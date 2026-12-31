@@ -727,14 +727,14 @@ local function pointDanger(pos, tf)
 end
 
 -- healing -------------------------------------------------------------------
-local function findHealTarget(curPos)
+local function findBlessing(name, curPos)
     local rb = workspace:FindFirstChild("RaidBlessings")
     if not rb then
         return nil
     end
     local best, bestD = nil, math.huge
     for _, p in ipairs(rb:GetChildren()) do
-        if p:IsA("BasePart") and p.Name == "NatureBlessing" then
+        if p:IsA("BasePart") and p.Name == name then
             local d = dist2D(curPos, p.Position)
             if d < bestD then
                 best, bestD = p, d
@@ -742,6 +742,10 @@ local function findHealTarget(curPos)
         end
     end
     return best
+end
+
+local function findHealTarget(curPos)
+    return findBlessing("NatureBlessing", curPos)
 end
 
 local function findCrystal(boss, curPos)
@@ -1562,13 +1566,32 @@ local function mainStep(dt)
         State.circles = buildCircles(tf, now)
         local crystalPos = findCrystal(boss, pos)
         State.crystal = crystalPos
-        if crystalPos then
-            local healOrb = nil
+        local wf = boss:GetAttribute("WallFire")
+        local we = boss:GetAttribute("WallEnd")
+        local wallFiringNow = type(wf) == "number" and type(we) == "number" and now >= wf - 0.25 and now <= we + 0.25
+        local healOrb = nil
+        if hpRatio < 0.65 then
+            healOrb = findHealTarget(pos)
+        end
+        local starOrb = nil
+        if not healOrb and not wallFiringNow then
+            starOrb = findBlessing("StarBlessing", pos)
+        end
+        if healOrb or starOrb then
+            local orb = healOrb or starOrb
+            State.target = Vector3.new(orb.Position.X, 0, orb.Position.Z)
+            State.mode = "heal"
+            State.score = 0
+            State.faceTarget = crystalPos or bossXZ
+            State.blessingTarget = orb.Name
+        elseif crystalPos then
+            State.blessingTarget = nil
+            local healOrb2 = nil
             if hpRatio < 0.55 then
-                healOrb = findHealTarget(pos)
+                healOrb2 = findHealTarget(pos)
             end
-            if healOrb then
-                State.target = Vector3.new(healOrb.Position.X, 0, healOrb.Position.Z)
+            if healOrb2 then
+                State.target = Vector3.new(healOrb2.Position.X, 0, healOrb2.Position.Z)
                 State.mode = "heal"
                 State.score = 0
                 State.faceTarget = crystalPos
