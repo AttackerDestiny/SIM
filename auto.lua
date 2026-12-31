@@ -98,7 +98,8 @@ local CFG = {
     EscapeRadius = 78,
     BossMelee = 44,
     BlessingSpeed = 260,
-    SkillRange = 52,
+    CollectStarRange = 50,
+    SkillRange = 55,
     FPSBoost = true,
     FPSCap = 240,
     VisualFPS = false, -- keep false: no render/effect hiding, no screen artifacts
@@ -115,12 +116,12 @@ local CFG = {
     SkillSpamInterval = 0.3,
     DirectSkillSpam = false,
     KillAura = true,
-    KillAuraRange = 30,
-    KillAuraSwitch = 0.16,
+    KillAuraRange = 42,
+    KillAuraSwitch = 0.075,
     Circle = true,
-    CircleSpeedBoss = 90,
+    CircleSpeedBoss = 80,
     CircleSpeedCrystal = 55,
-    CircleRadiusBoss = 16,
+    CircleRadiusBoss = 11,
     CircleRadiusCrystal = 7,
 }
 
@@ -186,6 +187,14 @@ local State = {
     lastRestartCheck = 0,
     lastRestartClick = 0,
     restartClicks = 0,
+    runStartedAt = nil,
+    winStartedAt = nil,
+    winLog = {},
+    lastElapsed = nil,
+    lastCycle = nil,
+    lastIntermission = nil,
+    lastVictoryAt = nil,
+    currentWin = nil,
     orbitDir = 1,
     orbitFlipAt = 0,
     circling = false,
@@ -458,14 +467,54 @@ end
 do
     local raidState = RS.Shared.Remotes.RaidState
     local conn = raidState.OnClientEvent:Connect(function(kind, payload, extra)
+        local now = workspace:GetServerTimeNow()
         if (kind == "Snapshot" or kind == "State") and type(payload) == "table" then
             if type(payload.round) == "number" then
                 State.raidRound = payload.round
             end
             if type(payload.status) == "string" then
+                local prevStatus = State.raidStatus
                 State.raidStatus = payload.status
+                if payload.status == "Running" and prevStatus ~= "Running" then
+                    if State.currentWin and not State.currentWin.recorded then
+                        State.currentWin.nextStartAt = now
+                        if State.lastVictoryAt then
+                            State.lastIntermission = now - State.lastVictoryAt
+                            State.currentWin.intermission = State.lastIntermission
+                        end
+                        if State.winStartedAt then
+                            State.currentWin.startedAt = State.winStartedAt
+                        end
+                        if State.currentWin.startedAt then
+                            State.lastCycle = now - State.currentWin.startedAt
+                            State.currentWin.cycle = State.lastCycle
+                        end
+                        State.currentWin.recorded = true
+                        State.winLog[#State.winLog + 1] = string.format(
+                            "r%s fight=%.1f inter=%.1f cycle=%.1f",
+                            tostring(State.currentWin.round),
+                            tonumber(State.currentWin.elapsed) or -1,
+                            State.currentWin.intermission or -1,
+                            State.currentWin.cycle or -1
+                        )
+                        if #State.winLog > 12 then
+                            table.remove(State.winLog, 1)
+                        end
+                    end
+                    State.winStartedAt = now
+                    State.lastVictoryAt = nil
+                end
                 if payload.status == "Failed" or payload.status == "Victory" then
                     State.finishReason = payload.status
+                    if payload.status == "Victory" then
+                        State.lastVictoryAt = now
+                        if State.currentWin then
+                            State.currentWin.victoryAt = now
+                            if not State.currentWin.startedAt then
+                                State.currentWin.startedAt = State.winStartedAt or now
+                            end
+                        end
+                    end
                 elseif payload.status == "Countdown" or payload.status == "Running" then
                     State.finishReason = nil
                     State.retryAttempts = 0
@@ -476,6 +525,16 @@ do
                 State.raidRound = extra.round
             end
             State.finishReason = "Finished"
+            State.currentWin = {
+                round = State.raidRound,
+                elapsed = type(extra) == "table" and tonumber(extra.elapsed) or nil,
+                startedAt = State.winStartedAt or now,
+                finishedAt = now,
+                recorded = false,
+            }
+            if State.currentWin.elapsed then
+                State.lastElapsed = State.currentWin.elapsed
+            end
         end
     end)
     State.castConns[#State.castConns + 1] = conn
@@ -1264,7 +1323,7 @@ local function autoClickRestart(now)
     if not CFG.InstantRetry then
         return
     end
-    if now - (State.lastRestartCheck or 0) < 0.12 then
+    if now - (State.lastRestartCheck or 0) < 0.05 then
         return
     end
     State.lastRestartCheck = now
@@ -1278,18 +1337,30 @@ local function autoClickRestart(now)
     if not btn or not btn:IsA("GuiButton") or not btn.Visible then
         return
     end
-    if now - (State.lastRestartClick or 0) < 0.6 then
+    if now - (State.lastRestartClick or 0) < 0.25 then
         return
     end
     State.lastRestartClick = now
-    local fireSignal = rawget(getfenv(), "firesignal")
+    local fireSignal = nil
+    local okEnv, envRef = pcall(getfenv)
+    if okEnv and type(envRef) == "table" then
+        fireSignal = rawget(envRef, "firesignal") or envRef.firesignal
+    end
+    if type(fireSignal) ~= "function" and typeof(getgenv) == "function" then
+        local g = getgenv()
+        if type(g) == "table" and type(g.firesignal) == "function" then
+            fireSignal = g.firesignal
+        end
+    end
     local fired = false
+    local fireErr = nil
     if type(fireSignal) == "function" then
-        local ok = pcall(fireSignal, btn.Activated)
+        local ok, err = pcall(fireSignal, btn.Activated)
         fired = ok
+        fireErr = err
     end
     State.restartClicks = (State.restartClicks or 0) + 1
-    State.retryLog[#State.retryLog + 1] = string.format("%.1f restartBtn fired=%s", now, tostring(fired))
+    State.retryLog[#State.retryLog + 1] = string.format("%.1f restartBtn fired=%s err=%s", now, tostring(fired), tostring(fireErr))
     if #State.retryLog > 12 then
         table.remove(State.retryLog, 1)
     end
@@ -1383,7 +1454,7 @@ local function getEvadeTarget(pos, closeGuard, now, anchorXZ)
     -- Tornado dodge: pick the point on a small safety circle around the Cyclone that is
     -- closest to the boss/crystal (the side facing the target). Character stays in skill/M1
     -- range and keeps attacking while the Cyclone slides past.
-    local safeR = 17
+    local safeR = 19
     local best, bestScore = nil, math.huge
     for _, a in ipairs(actors:GetChildren()) do
         if a:IsA("BasePart") and a.Name == "Cyclone" then
@@ -1537,7 +1608,10 @@ local function mainStep(dt)
         end
         local starOrb = nil
         if not healOrb and not wallFiringNow and not crystalPos then
-            starOrb = findBlessing("StarBlessing", pos)
+            local nearStar = findBlessing("StarBlessing", pos)
+            if nearStar and dist2D(pos, nearStar.Position) <= CFG.CollectStarRange then
+                starOrb = nearStar
+            end
         end
         if healOrb or starOrb then
             local orb = healOrb or starOrb
@@ -1699,6 +1773,9 @@ local function mainStep(dt)
     -- Radial escape from Cyclone/GazeTarget actors overrides orbit/crystal targets while close.
     local evade = nil
     local evadeAnchor = State.crystal or bossXZ
+    if State.decMode == "heal" and State.target then
+        evadeAnchor = State.target
+    end
     if State.decMode ~= "wall" then
         evade = getEvadeTarget(root.Position, State.decMode == "crystal", now, evadeAnchor)
     else
@@ -1743,7 +1820,7 @@ local function mainStep(dt)
                 end
             end
             if nearbyGaze then
-                cSpeed = math.max(cSpeed, 125)
+                cSpeed = math.max(cSpeed, 105)
             end
             local dtc = math.clamp(dt, 1 / 240, 0.05)
             local chord = math.max(cSpeed * dtc, 2.2)
@@ -1880,8 +1957,8 @@ local function mainStep(dt)
             local key = skillReady()
             if key then
                 pressKey(key)
-                State.pendingSkillUntil = now + 1.0
-                State.nextSkillAt = now + 0.15
+                State.pendingSkillUntil = now + 0.35
+                State.nextSkillAt = now + 0.12
                 State.lastSkill = key
             end
         end
@@ -2079,6 +2156,10 @@ function Auto.GetState()
         rejected = State.rejected or 0,
         auraCount = State.auraCount or 0,
         auraTarget = State.auraTarget,
+        lastElapsed = State.lastElapsed,
+        lastCycle = State.lastCycle,
+        lastIntermission = State.lastIntermission,
+        winLog = table.move(State.winLog or {}, 1, #(State.winLog or {}), 1, {}),
     }
 end
 
