@@ -170,6 +170,16 @@ local State = {
     anchorRoot = nil,
     stableChar = nil,
     celebrateAnchor = nil,
+    wallKey = nil,
+    wallBase = nil,
+    wallTangent = nil,
+    wallMaxOff = 48,
+    wallOffset = 0,
+    evadeActor = nil,
+    evadeUntil = 0,
+    lastRestartCheck = 0,
+    lastRestartClick = 0,
+    restartClicks = 0,
 }
 
 -- Reused flat circle buffer: zero allocations per decision tick.
@@ -1235,6 +1245,41 @@ local function restoreHumanoidStates()
     end
 end
 
+local function autoClickRestart(now)
+    if not CFG.InstantRetry then
+        return
+    end
+    if now - (State.lastRestartCheck or 0) < 0.12 then
+        return
+    end
+    State.lastRestartCheck = now
+    local gui = LocalPlayer:FindFirstChild("PlayerGui")
+    local party = gui and gui:FindFirstChild("Partylist")
+    local redo = party and party:FindFirstChild("Redo")
+    if not redo or not redo:IsA("GuiObject") or not redo.Visible then
+        return
+    end
+    local btn = redo:FindFirstChild("RestartNow")
+    if not btn or not btn:IsA("GuiButton") or not btn.Visible then
+        return
+    end
+    if now - (State.lastRestartClick or 0) < 0.6 then
+        return
+    end
+    State.lastRestartClick = now
+    local fireSignal = rawget(getfenv(), "firesignal")
+    local fired = false
+    if type(fireSignal) == "function" then
+        local ok = pcall(fireSignal, btn.Activated)
+        fired = ok
+    end
+    State.restartClicks = (State.restartClicks or 0) + 1
+    State.retryLog[#State.retryLog + 1] = string.format("%.1f restartBtn fired=%s", now, tostring(fired))
+    if #State.retryLog > 12 then
+        table.remove(State.retryLog, 1)
+    end
+end
+
 local function handleInstantRetry(now)
     if not CFG.InstantRetry or not State.finishReason then
         return
@@ -1313,44 +1358,81 @@ local function scanKillAura(pos, now)
     return State.auraTarget
 end
 
-local function getEvadeTarget(pos, closeGuard)
+local function getEvadeTarget(pos, closeGuard, now)
     local actors = workspace:FindFirstChild("FrostDragonActors")
     if not actors then
+        State.evadeActor = nil
         return nil
     end
-    local nearest, nd, isGaze = nil, math.huge, false
-    for _, a in ipairs(actors:GetChildren()) do
-        if a:IsA("BasePart") and (a.Name == "Cyclone" or a.Name == "GazeTarget") then
-            local d = dist2D(pos, a.Position)
-            local threshold
-            if a.Name == "GazeTarget" then
-                threshold = 38
-            elseif closeGuard then
-                threshold = 55
-            else
-                threshold = 75
-            end
-            if d < threshold and d < nd then
-                nearest, nd, isGaze = a, d, (a.Name == "GazeTarget")
-            end
+
+    local chosen, isGaze = nil, false
+
+    -- Latched escape: keep circling the same actor until it disappears / lock expires.
+    local latched = State.evadeActor
+    if latched then
+        if latched.Parent and now < (State.evadeUntil or 0)
+            and latched:IsA("BasePart") and (latched.Name == "Cyclone" or latched.Name == "GazeTarget") then
+            chosen = latched
+            isGaze = latched.Name == "GazeTarget"
+            State.evadeUntil = math.max(State.evadeUntil or 0, now + 0.35)
+        else
+            State.evadeActor = nil
         end
     end
-    if not nearest then
+
+    if not chosen then
+        local nearest, nd, nearestGaze = nil, math.huge, false
+        for _, a in ipairs(actors:GetChildren()) do
+            if a:IsA("BasePart") and (a.Name == "Cyclone" or a.Name == "GazeTarget") then
+                local d = dist2D(pos, a.Position)
+                local threshold
+                if a.Name == "GazeTarget" then
+                    threshold = 38
+                elseif closeGuard then
+                    threshold = 55
+                else
+                    threshold = 75
+                end
+                if d < threshold and d < nd then
+                    nearest, nd, nearestGaze = a, d, (a.Name == "GazeTarget")
+                end
+            end
+        end
+        if nearest then
+            chosen, isGaze = nearest, nearestGaze
+            State.evadeActor = nearest
+            State.evadeUntil = now + 1.0
+        end
+    end
+
+    if not chosen then
         return nil
     end
-    local dx = pos.X - nearest.Position.X
-    local dz = pos.Z - nearest.Position.Z
-    local m = math.sqrt(dx * dx + dz * dz)
-    if m < 0.1 then
-        dx, dz, m = 1, 0, 1
+
+    -- Circle-strafe around the actor (smooth orbit instead of straight-line jitter).
+    local dx = pos.X - chosen.Position.X
+    local dz = pos.Z - chosen.Position.Z
+    local d = math.sqrt(dx * dx + dz * dz)
+    local rx, rz
+    if d < 0.1 then
+        rx, rz, d = 1, 0, 1
+    else
+        rx, rz = dx / d, dz / d
     end
-    local push = isGaze and 50 or 72
-    return Vector3.new(pos.X + (dx / m) * push, 0, pos.Z + (dz / m) * push)
+    local orbit = isGaze and 46 or 64
+    local radius = math.max(orbit, d + 14)
+    local tx = -rz
+    local tz = rx
+    local lead = 0.75 * radius
+    local targetX = chosen.Position.X + rx * radius + tx * lead
+    local targetZ = chosen.Position.Z + rz * radius + tz * lead
+    return Vector3.new(targetX, 0, targetZ)
 end
 
 local function mainStep(dt)
     local now = serverNow()
     State.now = now
+    autoClickRestart(now)
     handleInstantRetry(now)
     local char, humanoid, root = getCharacter()
     local boss = getBoss()
@@ -1503,7 +1585,71 @@ local function mainStep(dt)
             if special then
                 local bestPt = special
                 local bestD = pointDanger(special, tf)
-                if specialKind == "wall" or specialKind == "flight" then
+                if specialKind == "wall" then
+                    -- Lock the wall anchor once per wall event; only slide along the wall when the
+                    -- current spot becomes dangerous. Re-picking every tick caused left/right tweening.
+                    local wallKey = tostring(boss:GetAttribute("WallStarted")) .. ":" .. tostring(boss:GetAttribute("WallEnd"))
+                    local actors = workspace:FindFirstChild("FrostDragonActors")
+                    local wall = actors and actors:FindFirstChild("BreathWall")
+                    if State.wallKey ~= wallKey or not State.wallBase then
+                        State.wallKey = wallKey
+                        State.wallBase = special
+                        local tangent = specialTangent
+                        if not tangent then
+                            local axis = flat(special - pos)
+                            if axis.Magnitude > 0.1 then
+                                axis = axis.Unit
+                            else
+                                axis = Vector3.new(1, 0, 0)
+                            end
+                            tangent = Vector3.new(-axis.Z, 0, axis.X)
+                        end
+                        State.wallTangent = tangent
+                        local maxOff = 48
+                        if wall and wall:IsA("BasePart") then
+                            maxOff = math.clamp(math.max(wall.Size.X, wall.Size.Z) / 2 - 6, 14, 96)
+                        end
+                        State.wallMaxOff = maxOff
+                        local rel = flat(pos - special)
+                        State.wallOffset = math.clamp(rel.X * tangent.X + rel.Z * tangent.Z, -maxOff, maxOff)
+                    end
+                    local base = State.wallBase
+                    local tangent = State.wallTangent or Vector3.new(1, 0, 0)
+                    local maxOff = State.wallMaxOff or 48
+                    local curOff = State.wallOffset or 0
+                    local curPt = base + tangent * curOff
+                    local curDanger = pointDanger(curPt, tf)
+                    if curDanger > 0 then
+                        local step = math.max(8, maxOff / 6)
+                        local offsets = {}
+                        local o = -maxOff
+                        while o <= maxOff + 0.01 do
+                            offsets[#offsets + 1] = o
+                            o = o + step
+                        end
+                        table.sort(offsets, function(a, b)
+                            return math.abs(a - curOff) < math.abs(b - curOff)
+                        end)
+                        local moveOff, movePt, moveD = nil, nil, curDanger
+                        for _, off in ipairs(offsets) do
+                            local cand = base + tangent * off
+                            local d = pointDanger(cand, tf)
+                            if d < moveD then
+                                moveOff, movePt, moveD = off, cand, d
+                                if d == 0 then
+                                    break
+                                end
+                            end
+                        end
+                        if movePt then
+                            State.wallOffset = moveOff
+                            curPt = movePt
+                            curDanger = moveD
+                        end
+                    end
+                    bestPt = curPt
+                    bestD = curDanger
+                elseif specialKind == "flight" then
                     local tangent = specialTangent
                     if not tangent then
                         local axis = flat(special - pos)
@@ -1514,25 +1660,13 @@ local function mainStep(dt)
                         end
                         tangent = Vector3.new(-axis.Z, 0, axis.X)
                     end
-                    local maxOff = 96
-                    if specialKind == "wall" then
-                        local actors = workspace:FindFirstChild("FrostDragonActors")
-                        local wall = actors and actors:FindFirstChild("BreathWall")
-                        if wall and wall:IsA("BasePart") then
-                            local halfLen = math.max(wall.Size.X, wall.Size.Z) / 2
-                            maxOff = math.clamp(halfLen - 6, 14, 96)
-                        end
-                    end
-                    local step = math.max(8, maxOff / 6)
-                    local off = -maxOff
-                    while off <= maxOff + 0.01 do
+                    for _, off in ipairs({ -72, -48, -24, 24, 48, 72 }) do
                         local cand = special + tangent * off
                         local d = pointDanger(cand, tf)
                         if d < bestD then
                             bestD = d
                             bestPt = cand
                         end
-                        off = off + step
                     end
                 end
                 State.target = bestPt
@@ -1557,7 +1691,7 @@ local function mainStep(dt)
     -- Radial escape from Cyclone/GazeTarget actors overrides orbit/crystal targets while close.
     local evade = nil
     if State.decMode ~= "wall" then
-        evade = getEvadeTarget(root.Position, State.decMode == "crystal")
+        evade = getEvadeTarget(root.Position, State.decMode == "crystal", now)
     else
         -- While the wall is actually firing, cover beats dodging a Cyclone tick.
         local wallFire = boss and boss:GetAttribute("WallFire")
@@ -1565,7 +1699,9 @@ local function mainStep(dt)
         local firing = type(wallFire) == "number" and type(wallEnd) == "number"
             and now >= wallFire - 0.2 and now <= wallEnd + 0.2
         if not firing then
-            evade = getEvadeTarget(root.Position, false)
+            evade = getEvadeTarget(root.Position, false, now)
+        else
+            State.evadeActor = nil
         end
     end
     if evade then
@@ -1642,8 +1778,8 @@ local function mainStep(dt)
         else
             desiredY = (State.groundY or 0) + CFG.HoverHeight
         end
-        local maxDy = 280 * math.min(dt, 0.05)
-        local newY = pos.Y + math.clamp(desiredY - pos.Y, -maxDy, maxDy)
+        local alpha = 1 - math.exp(-7 * math.min(dt, 0.05))
+        local newY = pos.Y + (desiredY - pos.Y) * alpha
         State.flyY = newY
 
         local newPos = Vector3.new(nx, newY, nz)
