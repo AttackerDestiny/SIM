@@ -86,7 +86,7 @@ local M = {
 }
 
 local CFG = {
-    WalkSpeed = 160,
+    WalkSpeed = 220,
     OrbitRadius = 17,
     OrbitRadius2 = 27,
     OrbitStops = 16,
@@ -96,8 +96,9 @@ local CFG = {
     JumpLead = 0.37,
     Pad = 3.2,
     EscapeRadius = 78,
-    BossMelee = 34,
-    SkillRange = 48,
+    BossMelee = 44,
+    BlessingSpeed = 260,
+    SkillRange = 52,
     FPSBoost = true,
     FPSCap = 240,
     VisualFPS = false, -- keep false: no render/effect hiding, no screen artifacts
@@ -106,7 +107,6 @@ local CFG = {
     HoverHeight = 14.0,
     HighHover = false, -- true climbs to boss root height; boss contact kills at that altitude
     HoverAboveBoss = 3,
-    BossMelee = 44,
     SuperOptimize = true,
     CleanupInterval = 0.75,
     InstantRetry = true,
@@ -118,8 +118,8 @@ local CFG = {
     KillAuraRange = 30,
     KillAuraSwitch = 0.16,
     Circle = true,
-    CircleSpeedBoss = 72,
-    CircleSpeedCrystal = 52,
+    CircleSpeedBoss = 90,
+    CircleSpeedCrystal = 55,
     CircleRadiusBoss = 16,
     CircleRadiusCrystal = 7,
 }
@@ -1373,87 +1373,49 @@ local function scanKillAura(pos, now)
     return State.auraTarget
 end
 
-local function getEvadeTarget(pos, closeGuard, now, bossXZ)
+local function getEvadeTarget(pos, closeGuard, now, anchorXZ)
     local actors = workspace:FindFirstChild("FrostDragonActors")
-    if not actors then
-        State.evadeActor = nil
+    State.evadeActor = nil
+    if not actors or not anchorXZ then
         return nil
     end
 
-    local chosen, isGaze = nil, false
-
-    -- Latched escape: circle the same actor while it is near the boss; drop latch if it wanders off.
-    local latched = State.evadeActor
-    if latched then
-        if latched.Parent and now < (State.evadeUntil or 0)
-            and latched:IsA("BasePart") and (latched.Name == "Cyclone" or latched.Name == "GazeTarget") then
-            local d = dist2D(pos, latched.Position)
-            local exitDist = latched.Name == "Cyclone" and 58 or 48
-            if bossXZ and latched.Name == "Cyclone" and dist2D(bossXZ, latched.Position) > 75 then
-                State.evadeActor = nil
-            elseif d < exitDist then
-                chosen = latched
-                isGaze = latched.Name == "GazeTarget"
-                State.evadeUntil = math.max(State.evadeUntil or 0, now + 0.3)
-            else
-                State.evadeActor = nil
-            end
-        else
-            State.evadeActor = nil
-        end
-    end
-
-    if not chosen then
-        local nearest, nd, nearestGaze = nil, math.huge, false
-        for _, a in ipairs(actors:GetChildren()) do
-            if a:IsA("BasePart") and (a.Name == "Cyclone" or a.Name == "GazeTarget") then
-                local d = dist2D(pos, a.Position)
-                if bossXZ and a.Name == "Cyclone" and dist2D(bossXZ, a.Position) > 75 then
-                    -- ignore far tornadoes; the boss is the objective
+    -- Tornado dodge: pick the point on a small safety circle around the Cyclone that is
+    -- closest to the boss/crystal (the side facing the target). Character stays in skill/M1
+    -- range and keeps attacking while the Cyclone slides past.
+    local safeR = 17
+    local best, bestScore = nil, math.huge
+    for _, a in ipairs(actors:GetChildren()) do
+        if a:IsA("BasePart") and a.Name == "Cyclone" then
+            local sep = dist2D(anchorXZ, a.Position)
+            local d = dist2D(pos, a.Position)
+            if sep <= 110 and d < safeR + 22 then
+                local dx = anchorXZ.X - a.Position.X
+                local dz = anchorXZ.Z - a.Position.Z
+                local m = math.sqrt(dx * dx + dz * dz)
+                local ux, uz
+                if m > 0.1 then
+                    ux, uz = dx / m, dz / m
                 else
-                local threshold
-                if a.Name == "GazeTarget" then
-                    threshold = 38
-                elseif closeGuard then
-                    threshold = 55
-                else
-                    threshold = 75
+                    local px = pos.X - a.Position.X
+                    local pz = pos.Z - a.Position.Z
+                    local pm = math.sqrt(px * px + pz * pz)
+                    if pm > 0.1 then
+                        ux, uz = px / pm, pz / pm
+                    else
+                        ux, uz = 1, 0
+                    end
                 end
-                if d < threshold and d < nd then
-                    nearest, nd, nearestGaze = a, d, (a.Name == "GazeTarget")
-                end
+                local cand = Vector3.new(a.Position.X + ux * safeR, 0, a.Position.Z + uz * safeR)
+                local score = sep + math.abs(d - safeR)
+                if score < bestScore then
+                    bestScore = score
+                    best = cand
                 end
             end
         end
-        if nearest then
-            chosen, isGaze = nearest, nearestGaze
-            State.evadeActor = nearest
-            State.evadeUntil = now + 1.0
-        end
     end
-
-    if not chosen then
-        return nil
-    end
-
-    -- Circle-strafe around the actor (smooth orbit instead of straight-line jitter).
-    local dx = pos.X - chosen.Position.X
-    local dz = pos.Z - chosen.Position.Z
-    local d = math.sqrt(dx * dx + dz * dz)
-    local rx, rz
-    if d < 0.1 then
-        rx, rz, d = 1, 0, 1
-    else
-        rx, rz = dx / d, dz / d
-    end
-    local orbit = isGaze and 30 or 34
-    local radius = math.max(orbit, d + 10)
-    local tx = -rz
-    local tz = rx
-    local lead = 0.45 * radius
-    local targetX = chosen.Position.X + rx * radius + tx * lead
-    local targetZ = chosen.Position.Z + rz * radius + tz * lead
-    return Vector3.new(targetX, 0, targetZ)
+    return best
 end
 
 local function mainStep(dt)
@@ -1574,7 +1536,7 @@ local function mainStep(dt)
             healOrb = findHealTarget(pos)
         end
         local starOrb = nil
-        if not healOrb and not wallFiringNow then
+        if not healOrb and not wallFiringNow and not crystalPos then
             starOrb = findBlessing("StarBlessing", pos)
         end
         if healOrb or starOrb then
@@ -1736,8 +1698,9 @@ local function mainStep(dt)
 
     -- Radial escape from Cyclone/GazeTarget actors overrides orbit/crystal targets while close.
     local evade = nil
+    local evadeAnchor = State.crystal or bossXZ
     if State.decMode ~= "wall" then
-        evade = getEvadeTarget(root.Position, State.decMode == "crystal", now)
+        evade = getEvadeTarget(root.Position, State.decMode == "crystal", now, evadeAnchor)
     else
         -- While the wall is actually firing, cover beats dodging a Cyclone tick.
         local wallFire = boss and boss:GetAttribute("WallFire")
@@ -1745,9 +1708,7 @@ local function mainStep(dt)
         local firing = type(wallFire) == "number" and type(wallEnd) == "number"
             and now >= wallFire - 0.2 and now <= wallEnd + 0.2
         if not firing then
-            evade = getEvadeTarget(root.Position, false, now)
-        else
-            State.evadeActor = nil
+            evade = getEvadeTarget(root.Position, false, now, bossXZ)
         end
     end
     if evade then
@@ -1770,6 +1731,20 @@ local function mainStep(dt)
             local r = rel.Magnitude
             local ang = r > 0.1 and math.atan2(rel.X, rel.Z) or 0
             local dir = State.orbitDir or 1
+            -- Outrun GazeTarget while staying on the boss/crystal circle so hits never land.
+            local nearbyGaze = false
+            local actorsC = workspace:FindFirstChild("FrostDragonActors")
+            if actorsC then
+                for _, a in ipairs(actorsC:GetChildren()) do
+                    if a.Name == "GazeTarget" and a:IsA("BasePart") and dist2D(root.Position, a.Position) < 55 then
+                        nearbyGaze = true
+                        break
+                    end
+                end
+            end
+            if nearbyGaze then
+                cSpeed = math.max(cSpeed, 125)
+            end
             local dtc = math.clamp(dt, 1 / 240, 0.05)
             local chord = math.max(cSpeed * dtc, 2.2)
             local nextAng = ang + dir * (chord / cRadius)
@@ -1836,7 +1811,12 @@ local function mainStep(dt)
             local dz = State.target.Z - nz
             local mag = math.sqrt(dx * dx + dz * dz)
             if mag > 0.8 then
-                local moveSpeed = State.circling and State.circleSpeed or CFG.WalkSpeed
+                local moveSpeed = CFG.WalkSpeed
+                if State.circling then
+                    moveSpeed = State.circleSpeed
+                elseif State.decMode == "heal" then
+                    moveSpeed = CFG.BlessingSpeed
+                end
                 local step = math.min(mag, moveSpeed * math.min(dt, 0.05))
                 nx = nx + (dx / mag) * step
                 nz = nz + (dz / mag) * step
