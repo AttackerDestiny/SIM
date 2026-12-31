@@ -19,9 +19,24 @@ if game.PlaceId == 2990100290 then
         end
     end)
     pcall(function()
-        if queue_on_teleport then
-            -- Small queued loader: Volt rejects/ignores huge queued bodies; read the workspace copy after teleport.
-            queue_on_teleport([[
+        local queueFn = queue_on_teleport
+        if type(queueFn) ~= "function" and type(getgenv) == "function" then
+            local g = getgenv()
+            if type(g) == "table" then
+                queueFn = g.queue_on_teleport or (g.syn and g.syn.queue_on_teleport)
+            end
+        end
+        if type(queueFn) ~= "function" then
+            local okSyn, synRef = pcall(function()
+                return syn
+            end)
+            if okSyn and type(synRef) == "table" and type(synRef.queue_on_teleport) == "function" then
+                queueFn = synRef.queue_on_teleport
+            end
+        end
+        if type(queueFn) == "function" then
+            -- Small queued loader: Volt/Arceus reject huge queued bodies; fetch or read cache after teleport.
+            queueFn([[
 task.spawn(function()
     for _ = 1, 400 do
         if game:IsLoaded() then
@@ -36,15 +51,25 @@ task.spawn(function()
         end)
         if okHttp and type(fetched) == "string" and #fetched > 100 then
             src = fetched
-            pcall(writefile, "rime_auto.lua", src)
-        else
-            src = readfile("rime_auto.lua")
+            if type(writefile) == "function" then
+                pcall(writefile, "rime_auto.lua", src)
+            end
+        elseif type(readfile) == "function" then
+            local okRead, cached = pcall(readfile, "rime_auto.lua")
+            if okRead then
+                src = cached
+            end
         end
-        local fn = loadstring(src)
-        if fn then
-            fn()
+        if type(src) ~= "string" or #src < 100 then
+            warn("[RimeAuto] queued load: no source available")
+            return
+        end
+        local fn = loadstring or load
+        local compiled, err = fn(src)
+        if compiled then
+            compiled()
         else
-            warn("[RimeAuto] loadstring failed")
+            warn("[RimeAuto] loadstring failed: " .. tostring(err))
         end
     end)
     if not ok then
@@ -53,6 +78,8 @@ task.spawn(function()
 end)
 ]])
             print("[RimeAuto] queued loader for teleport")
+        else
+            print("[RimeAuto] queue_on_teleport unavailable; run the loader again in Raids")
         end
     end)
     return
@@ -103,7 +130,7 @@ local CFG = {
     FPSBoost = true,
     FPSCap = 240,
     VisualFPS = false, -- keep false: no render/effect hiding, no screen artifacts
-    ShowUI = false,    -- keep false: no on-screen overlay covering the game HUD
+    ShowUI = true,     -- draggable status HUD (touch + mouse, Arceus X safe)
     Fly = true,
     HoverHeight = 14.0,
     HighHover = false, -- true climbs to boss root height; boss contact kills at that altitude
@@ -199,6 +226,14 @@ local State = {
     orbitFlipAt = 0,
     circling = false,
     circleSpeed = 72,
+    sessionStart = os.clock(),
+    attempts = 0,
+    wins = 0,
+    lastWinRound = nil,
+    rimeValue = nil,
+    rimeLast = nil,
+    rimeEarned = 0,
+    uiRefs = nil,
 }
 
 -- Reused flat circle buffer: zero allocations per decision tick.
@@ -224,6 +259,30 @@ end
 
 local function serverNow()
     return workspace:GetServerTimeNow()
+end
+
+local function recordWin(round)
+    round = tonumber(round) or State.raidRound or 0
+    if State.lastWinRound == round then
+        return
+    end
+    State.lastWinRound = round
+    State.wins = (State.wins or 0) + 1
+end
+
+local function getRimeCoins()
+    local stats = LocalPlayer:FindFirstChild("Stats")
+    if not stats then
+        return nil
+    end
+    local v = stats:FindFirstChild("WINTER2026") or stats:FindFirstChild("SnowflakesCollected")
+    if v and v:IsA("ValueBase") then
+        local n = tonumber(v.Value)
+        if n then
+            return n
+        end
+    end
+    return nil
 end
 
 local function getBoss()
@@ -476,6 +535,7 @@ do
                 local prevStatus = State.raidStatus
                 State.raidStatus = payload.status
                 if payload.status == "Running" and prevStatus ~= "Running" then
+                    State.attempts = (State.attempts or 0) + 1
                     if State.currentWin and not State.currentWin.recorded then
                         State.currentWin.nextStartAt = now
                         if State.lastVictoryAt then
@@ -508,6 +568,9 @@ do
                     State.finishReason = payload.status
                     if payload.status == "Victory" then
                         State.lastVictoryAt = now
+                        if prevStatus ~= "Victory" then
+                            recordWin(State.raidRound or payload.round)
+                        end
                         if State.currentWin then
                             State.currentWin.victoryAt = now
                             if not State.currentWin.startedAt then
@@ -525,6 +588,7 @@ do
                 State.raidRound = extra.round
             end
             State.finishReason = "Finished"
+            recordWin((type(extra) == "table" and extra.round) or State.raidRound)
             State.currentWin = {
                 round = State.raidRound,
                 elapsed = type(extra) == "table" and tonumber(extra.elapsed) or nil,
@@ -1009,59 +1073,461 @@ local function restoreCollide()
     table.clear(State.originalCollide)
 end
 
+local UIS = game:GetService("UserInputService")
+
+local function fmtInt(n)
+    n = math.floor(tonumber(n) or 0)
+    local rev = string.reverse(tostring(math.abs(n)))
+    rev = string.gsub(rev, "(%d%d%d)", "%1,")
+    local out = string.reverse(rev)
+    if out:sub(1, 1) == "," then
+        out = out:sub(2)
+    end
+    if n < 0 then
+        out = "-" .. out
+    end
+    return out
+end
+
+local function fmtCompact(n)
+    n = tonumber(n) or 0
+    local a = math.abs(n)
+    if a >= 1e9 then
+        return string.format("%.2fB", n / 1e9)
+    elseif a >= 1e6 then
+        return string.format("%.2fM", n / 1e6)
+    elseif a >= 1e3 then
+        return string.format("%.1fk", n / 1e3)
+    end
+    return string.format("%d", math.floor(n + 0.5))
+end
+
+local function fmtDuration(sec)
+    sec = math.max(0, math.floor(tonumber(sec) or 0))
+    local h = math.floor(sec / 3600)
+    local m = math.floor((sec % 3600) / 60)
+    local s = sec % 60
+    if h > 0 then
+        return string.format("%d:%02d:%02d", h, m, s)
+    end
+    return string.format("%02d:%02d", m, s)
+end
+
 local function updateUI()
-    if not State.label then
+    local refs = State.uiRefs
+    if not refs then
         return
     end
-    local hp = State.hp > 0 and math.floor(State.hp) or 0
-    State.label.Text = string.format(
-        "RimeAuto %s | %s | hp:%d | spd:%d | F8 stop",
-        State.active and "ON" or "idle",
-        State.mode,
-        hp,
-        CFG.WalkSpeed
+
+    local nowClock = os.clock()
+    local uptime = math.max(0, nowClock - (State.sessionStart or nowClock))
+    local rime = getRimeCoins()
+    if rime then
+        if State.rimeLast ~= nil then
+            local delta = rime - State.rimeLast
+            if delta > 0 then
+                State.rimeEarned = (State.rimeEarned or 0) + delta
+            end
+        end
+        State.rimeLast = rime
+        State.rimeValue = rime
+    end
+    local shownRime = State.rimeValue or 0
+    local rate = uptime > 0.75 and ((State.rimeEarned or 0) * 3600 / uptime) or 0
+
+    refs.uptime.Text = fmtDuration(uptime)
+    refs.attempts.Text = tostring(State.attempts or 0)
+    refs.rime.Text = fmtInt(shownRime)
+    refs.rate.Text = (rate > 0 and "+" or "") .. fmtCompact(rate) .. "/h"
+
+    local status, color
+    if State.lastError then
+        status, color = "ERROR", Color3.fromRGB(255, 95, 115)
+    elseif State.finishReason then
+        status, color = "RETRY", Color3.fromRGB(255, 196, 87)
+    elseif State.raidStatus == "Running" and State.active then
+        status, color = "LIVE", Color3.fromRGB(92, 235, 165)
+    elseif State.raidStatus == "Running" then
+        status, color = "ARMED", Color3.fromRGB(92, 198, 255)
+    elseif State.raidStatus then
+        status, color = tostring(State.raidStatus):upper():sub(1, 7), Color3.fromRGB(92, 198, 255)
+    else
+        status, color = "IDLE", Color3.fromRGB(150, 165, 190)
+    end
+    refs.status.Text = status
+    refs.status.TextColor3 = color
+    refs.pill.BackgroundColor3 = color
+    refs.dot.BackgroundColor3 = color
+
+    local hp = math.max(0, State.hp or 0)
+    refs.footer.Text = string.format(
+        "WINS %d  |  ROUND %s  |  HP %s",
+        State.wins or 0,
+        tostring(State.raidRound or 0),
+        fmtCompact(hp)
     )
 end
 
 local function buildUI()
     if not CFG.ShowUI then
         State.ui = nil
-        State.label = nil
+        State.uiRefs = nil
         return
     end
+
     local gui = Instance.new("ScreenGui")
     gui.Name = "RimeAutoUI"
     gui.ResetOnSpawn = false
     gui.IgnoreGuiInset = true
     gui.DisplayOrder = 99998
-    gui.Parent = LocalPlayer:FindFirstChild("PlayerGui") or LocalPlayer
+    gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+
+    -- Prefer executor hidden UI (Arceus X / Volt); fall back to PlayerGui.
+    local parent = LocalPlayer:FindFirstChild("PlayerGui") or LocalPlayer
+    if type(gethui) == "function" then
+        local ok, hui = pcall(gethui)
+        if ok and typeof(hui) == "Instance" then
+            parent = hui
+        end
+    end
+    if type(protect_gui) == "function" then
+        pcall(protect_gui, gui)
+    elseif syn and type(syn.protect_gui) == "function" then
+        pcall(syn.protect_gui, gui)
+    end
+    local parentOk = pcall(function()
+        gui.Parent = parent
+    end)
+    if not parentOk then
+        gui.Parent = LocalPlayer:FindFirstChild("PlayerGui") or LocalPlayer
+    end
 
     local frame = Instance.new("Frame")
-    frame.Size = UDim2.new(0, 420, 0, 24)
-    frame.Position = UDim2.new(0, 12, 0, 42)
-    frame.BackgroundColor3 = Color3.fromRGB(16, 18, 24)
-    frame.BackgroundTransparency = 0.15
+    frame.Name = "Panel"
+    frame.Size = UDim2.fromOffset(310, 178)
+    frame.Position = UDim2.fromOffset(14, 54)
+    frame.BackgroundColor3 = Color3.fromRGB(13, 18, 30)
+    frame.BackgroundTransparency = 0.04
     frame.BorderSizePixel = 0
+    frame.ClipsDescendants = false
     frame.Parent = gui
 
     local corner = Instance.new("UICorner")
-    corner.CornerRadius = UDim.new(0, 6)
+    corner.CornerRadius = UDim.new(0, 14)
     corner.Parent = frame
 
-    local label = Instance.new("TextLabel")
-    label.Size = UDim2.new(1, -16, 1, 0)
-    label.Position = UDim2.new(0, 8, 0, 0)
-    label.BackgroundTransparency = 1
-    label.Font = Enum.Font.Code
-    label.TextSize = 14
-    label.TextColor3 = Color3.fromRGB(235, 235, 240)
-    label.TextXAlignment = Enum.TextXAlignment.Left
-    label.Text = "RimeAuto"
-    label.Parent = frame
+    local bgGrad = Instance.new("UIGradient")
+    bgGrad.Rotation = 90
+    bgGrad.Color = ColorSequence.new(Color3.fromRGB(20, 28, 46), Color3.fromRGB(9, 13, 23))
+    bgGrad.Parent = frame
+
+    local stroke = Instance.new("UIStroke")
+    stroke.Thickness = 1
+    stroke.Color = Color3.fromRGB(82, 112, 155)
+    stroke.Transparency = 0.62
+    stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+    stroke.Parent = frame
+
+    local accent = Instance.new("Frame")
+    accent.Name = "Accent"
+    accent.Size = UDim2.new(1, -28, 0, 2)
+    accent.Position = UDim2.fromOffset(14, 0)
+    accent.BackgroundColor3 = Color3.fromRGB(86, 203, 255)
+    accent.BorderSizePixel = 0
+    accent.Parent = frame
+    local accentCorner = Instance.new("UICorner")
+    accentCorner.CornerRadius = UDim.new(0, 1)
+    accentCorner.Parent = accent
+    local accentGrad = Instance.new("UIGradient")
+    accentGrad.Color = ColorSequence.new(Color3.fromRGB(86, 203, 255), Color3.fromRGB(169, 132, 255))
+    accentGrad.Parent = accent
+
+    local header = Instance.new("Frame")
+    header.Name = "DragHandle"
+    header.Active = true
+    header.BackgroundTransparency = 1
+    header.Size = UDim2.new(1, -94, 0, 44)
+    header.Position = UDim2.fromOffset(0, 0)
+    header.Parent = frame
+
+    local logo = Instance.new("Frame")
+    logo.Size = UDim2.fromOffset(26, 26)
+    logo.Position = UDim2.fromOffset(12, 9)
+    logo.BackgroundColor3 = Color3.fromRGB(86, 203, 255)
+    logo.BorderSizePixel = 0
+    logo.Parent = frame
+    local logoCorner = Instance.new("UICorner")
+    logoCorner.CornerRadius = UDim.new(0, 8)
+    logoCorner.Parent = logo
+    local logoGrad = Instance.new("UIGradient")
+    logoGrad.Rotation = 45
+    logoGrad.Color = ColorSequence.new(Color3.fromRGB(86, 203, 255), Color3.fromRGB(143, 104, 255))
+    logoGrad.Parent = logo
+    local logoText = Instance.new("TextLabel")
+    logoText.Size = UDim2.new(1, 0, 1, 0)
+    logoText.BackgroundTransparency = 1
+    logoText.Font = Enum.Font.GothamBold
+    logoText.TextSize = 15
+    logoText.TextColor3 = Color3.fromRGB(255, 255, 255)
+    logoText.Text = "R"
+    logoText.Parent = logo
+
+    local title = Instance.new("TextLabel")
+    title.BackgroundTransparency = 1
+    title.Position = UDim2.fromOffset(46, 6)
+    title.Size = UDim2.fromOffset(150, 18)
+    title.Font = Enum.Font.GothamBold
+    title.TextSize = 13
+    title.TextColor3 = Color3.fromRGB(240, 246, 255)
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.Text = "RIME VALLEY"
+    title.Parent = frame
+
+    local subtitle = Instance.new("TextLabel")
+    subtitle.BackgroundTransparency = 1
+    subtitle.Position = UDim2.fromOffset(46, 23)
+    subtitle.Size = UDim2.fromOffset(150, 12)
+    subtitle.Font = Enum.Font.GothamMedium
+    subtitle.TextSize = 8
+    subtitle.TextColor3 = Color3.fromRGB(125, 150, 185)
+    subtitle.TextXAlignment = Enum.TextXAlignment.Left
+    subtitle.Text = "AUTO FARM  /  STATUS"
+    subtitle.Parent = frame
+
+    local pill = Instance.new("Frame")
+    pill.Name = "StatusPill"
+    pill.Size = UDim2.fromOffset(58, 20)
+    pill.Position = UDim2.new(1, -88, 0, 12)
+    pill.BackgroundColor3 = Color3.fromRGB(92, 235, 165)
+    pill.BackgroundTransparency = 0.82
+    pill.BorderSizePixel = 0
+    pill.Parent = frame
+    local pillCorner = Instance.new("UICorner")
+    pillCorner.CornerRadius = UDim.new(0, 10)
+    pillCorner.Parent = pill
+
+    local dot = Instance.new("Frame")
+    dot.Size = UDim2.fromOffset(6, 6)
+    dot.Position = UDim2.fromOffset(9, 7)
+    dot.BackgroundColor3 = Color3.fromRGB(92, 235, 165)
+    dot.BorderSizePixel = 0
+    dot.Parent = pill
+    local dotCorner = Instance.new("UICorner")
+    dotCorner.CornerRadius = UDim.new(0, 3)
+    dotCorner.Parent = dot
+
+    local status = Instance.new("TextLabel")
+    status.BackgroundTransparency = 1
+    status.Position = UDim2.fromOffset(19, 0)
+    status.Size = UDim2.fromOffset(37, 20)
+    status.Font = Enum.Font.GothamBold
+    status.TextSize = 9
+    status.TextColor3 = Color3.fromRGB(92, 235, 165)
+    status.TextXAlignment = Enum.TextXAlignment.Left
+    status.Text = "IDLE"
+    status.Parent = pill
+
+    local close = Instance.new("TextButton")
+    close.Name = "Close"
+    close.Size = UDim2.fromOffset(20, 20)
+    close.Position = UDim2.new(1, -27, 0, 12)
+    close.BackgroundTransparency = 1
+    close.Font = Enum.Font.GothamBold
+    close.TextSize = 14
+    close.TextColor3 = Color3.fromRGB(135, 155, 185)
+    close.Text = "x"
+    close.AutoButtonColor = false
+    close.ZIndex = 6
+    close.Parent = frame
+    close.Activated:Connect(function()
+        if Auto.Destroy then
+            pcall(Auto.Destroy)
+        end
+    end)
+
+    local function makeCard(x, y, labelText, valueText, accentColor, valueColor)
+        local card = Instance.new("Frame")
+        card.Size = UDim2.fromOffset(139, 45)
+        card.Position = UDim2.fromOffset(x, y)
+        card.BackgroundColor3 = Color3.fromRGB(21, 29, 46)
+        card.BackgroundTransparency = 0.12
+        card.BorderSizePixel = 0
+        card.Parent = frame
+        local c = Instance.new("UICorner")
+        c.CornerRadius = UDim.new(0, 9)
+        c.Parent = card
+        local st = Instance.new("UIStroke")
+        st.Thickness = 1
+        st.Color = Color3.fromRGB(70, 95, 130)
+        st.Transparency = 0.78
+        st.Parent = card
+        local bar = Instance.new("Frame")
+        bar.Size = UDim2.fromOffset(2, 24)
+        bar.Position = UDim2.fromOffset(0, 10)
+        bar.BackgroundColor3 = accentColor
+        bar.BorderSizePixel = 0
+        bar.Parent = card
+        local bc = Instance.new("UICorner")
+        bc.CornerRadius = UDim.new(0, 1)
+        bc.Parent = bar
+        local lbl = Instance.new("TextLabel")
+        lbl.BackgroundTransparency = 1
+        lbl.Position = UDim2.fromOffset(10, 5)
+        lbl.Size = UDim2.fromOffset(122, 11)
+        lbl.Font = Enum.Font.GothamMedium
+        lbl.TextSize = 9
+        lbl.TextColor3 = Color3.fromRGB(135, 152, 180)
+        lbl.TextXAlignment = Enum.TextXAlignment.Left
+        lbl.Text = labelText
+        lbl.Parent = card
+        local val = Instance.new("TextLabel")
+        val.BackgroundTransparency = 1
+        val.Position = UDim2.fromOffset(10, 18)
+        val.Size = UDim2.fromOffset(119, 21)
+        val.Font = Enum.Font.GothamBold
+        val.TextSize = 16
+        val.TextScaled = true
+        val.TextColor3 = valueColor or Color3.fromRGB(242, 247, 255)
+        val.TextXAlignment = Enum.TextXAlignment.Left
+        val.Text = valueText
+        val.Parent = card
+        local limit = Instance.new("UITextSizeConstraint")
+        limit.MaxTextSize = 16
+        limit.MinTextSize = 10
+        limit.Parent = val
+        return val
+    end
+
+    local uptimeValue = makeCard(12, 50, "UPTIME", "00:00", Color3.fromRGB(86, 203, 255))
+    local attemptsValue = makeCard(159, 50, "WIN ATTEMPTS", "0", Color3.fromRGB(161, 130, 255))
+    local rimeValue = makeCard(12, 102, "RIME COINS", "0", Color3.fromRGB(255, 204, 102), Color3.fromRGB(255, 224, 150))
+    local rateValue = makeCard(159, 102, "RIME / HOUR", "0/h", Color3.fromRGB(102, 235, 170), Color3.fromRGB(125, 245, 185))
+
+    local footer = Instance.new("TextLabel")
+    footer.Name = "Footer"
+    footer.BackgroundTransparency = 1
+    footer.Position = UDim2.fromOffset(14, 151)
+    footer.Size = UDim2.fromOffset(282, 16)
+    footer.Font = Enum.Font.GothamMedium
+    footer.TextSize = 9
+    footer.TextColor3 = Color3.fromRGB(120, 140, 170)
+    footer.TextXAlignment = Enum.TextXAlignment.Left
+    footer.Text = "WINS 0  |  ROUND 0  |  HP 0"
+    footer.Parent = frame
+
+    -- Scale down on small Android viewports (Arceus X).
+    local uiScale = Instance.new("UIScale")
+    uiScale.Parent = frame
+    local function applyScale()
+        local cam = workspace.CurrentCamera
+        local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+        if vp.X < 560 or vp.Y < 360 then
+            uiScale.Scale = 0.78
+        elseif vp.X < 800 or vp.Y < 520 then
+            uiScale.Scale = 0.9
+        else
+            uiScale.Scale = 1
+        end
+    end
+    applyScale()
+    local cam = workspace.CurrentCamera
+    if cam then
+        track(cam:GetPropertyChangedSignal("ViewportSize"):Connect(applyScale))
+    end
+
+    -- Drag: mouse on desktop, touch on Android. InputChanged is bound globally so
+    -- the drag keeps tracking even when the finger leaves the header.
+    local dragging, dragTouch = false, nil
+    local dragStart, startPos = Vector2.zero, Vector2.zero
+    local function pointerXY(input)
+        if input.UserInputType == Enum.UserInputType.MouseMovement
+            or input.UserInputType == Enum.UserInputType.MouseButton1 then
+            local m = UIS:GetMouseLocation()
+            return m.X, m.Y
+        end
+        return input.Position.X, input.Position.Y
+    end
+    local function moveDrag(input)
+        local x, y = pointerXY(input)
+        local dx, dy = x - dragStart.X, y - dragStart.Y
+        local vp = workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize or Vector2.new(1280, 720)
+        local abs = frame.AbsoluteSize
+        local maxX = math.max(0, vp.X - abs.X)
+        local maxY = math.max(0, vp.Y - abs.Y)
+        local nx = math.clamp(startPos.X + dx, 0, maxX)
+        local ny = math.clamp(startPos.Y + dy, 0, maxY)
+        frame.Position = UDim2.fromOffset(math.floor(nx + 0.5), math.floor(ny + 0.5))
+    end
+    track(header.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragTouch = input.UserInputType == Enum.UserInputType.Touch and input or nil
+            local x, y = pointerXY(input)
+            dragStart = Vector2.new(x, y)
+            startPos = Vector2.new(frame.Position.X.Offset, frame.Position.Y.Offset)
+        end
+    end))
+    track(UIS.InputChanged:Connect(function(input)
+        if not dragging then
+            return
+        end
+        if input.UserInputType == Enum.UserInputType.Touch then
+            if dragTouch == nil or input == dragTouch then
+                moveDrag(input)
+            end
+        elseif input.UserInputType == Enum.UserInputType.MouseMovement and dragTouch == nil then
+            moveDrag(input)
+        end
+    end))
+    track(UIS.InputEnded:Connect(function(input)
+        if not dragging then
+            return
+        end
+        if input.UserInputType == Enum.UserInputType.MouseButton1 and dragTouch == nil then
+            dragging = false
+        elseif input.UserInputType == Enum.UserInputType.Touch and (dragTouch == nil or input == dragTouch) then
+            dragging = false
+            dragTouch = nil
+        end
+    end))
 
     State.ui = gui
-    State.label = label
+    State.uiRefs = {
+        uptime = uptimeValue,
+        attempts = attemptsValue,
+        rime = rimeValue,
+        rate = rateValue,
+        footer = footer,
+        status = status,
+        pill = pill,
+        dot = dot,
+    }
     updateUI()
+end
+
+local function nativeMouse(down)
+    local ok = false
+    pcall(function()
+        if down then
+            if type(mouse1down) == "function" then
+                mouse1down()
+                ok = true
+            elseif type(mouse1press) == "function" then
+                mouse1press()
+                ok = true
+            end
+        else
+            if type(mouse1up) == "function" then
+                mouse1up()
+                ok = true
+            elseif type(mouse1release) == "function" then
+                mouse1release()
+                ok = true
+            end
+        end
+    end)
+    return ok
 end
 
 local function startMouseHold()
@@ -1069,9 +1535,18 @@ local function startMouseHold()
         return
     end
     State.holdingMouse = true
-    pcall(function()
+    local mobile = UIS.TouchEnabled and not UIS.KeyboardEnabled
+    if mobile and nativeMouse(true) then
+        State.nativeMouse = true
+        return
+    end
+    State.nativeMouse = false
+    local ok = pcall(function()
         VIM:SendMouseButtonEvent(0, 0, 0, true, game, 0)
     end)
+    if not ok then
+        State.nativeMouse = nativeMouse(true)
+    end
 end
 
 local function releaseMouse()
@@ -1079,19 +1554,61 @@ local function releaseMouse()
         return
     end
     State.holdingMouse = false
-    pcall(function()
+    if State.nativeMouse then
+        nativeMouse(false)
+        State.nativeMouse = false
+        return
+    end
+    local ok = pcall(function()
         VIM:SendMouseButtonEvent(0, 0, 0, false, game, 0)
     end)
+    if not ok then
+        nativeMouse(false)
+    end
 end
 
 local function pressKey(key)
-    pcall(function()
-        VIM:SendKeyEvent(true, key, false, game)
-    end)
+    local mobile = UIS.TouchEnabled and not UIS.KeyboardEnabled
+    local nativeKey = false
+    if mobile and type(keypress) == "function" then
+        nativeKey = pcall(keypress, key)
+    elseif mobile and type(keytap) == "function" then
+        pcall(keytap, key)
+        return
+    end
+    if not nativeKey then
+        local ok = pcall(function()
+            VIM:SendKeyEvent(true, key, false, game)
+        end)
+        if not ok then
+            pcall(function()
+                if type(keypress) == "function" then
+                    nativeKey = keypress(key)
+                elseif type(keytap) == "function" then
+                    keytap(key)
+                end
+            end)
+        end
+    end
     task.delay(0.12, function()
-        pcall(function()
+        if nativeKey then
+            pcall(function()
+                if type(keyrelease) == "function" then
+                    keyrelease(key)
+                end
+            end)
+            return
+        end
+        local okUp = pcall(function()
             VIM:SendKeyEvent(false, key, false, game)
         end)
+        if not okUp then
+            pcall(function()
+                if type(keyrelease) == "function" then
+                    keyrelease(key)
+                end
+            end)
+        end
     end)
 end
 
@@ -2160,6 +2677,11 @@ function Auto.GetState()
         lastCycle = State.lastCycle,
         lastIntermission = State.lastIntermission,
         winLog = table.move(State.winLog or {}, 1, #(State.winLog or {}), 1, {}),
+        attempts = State.attempts or 0,
+        wins = State.wins or 0,
+        uptime = math.max(0, os.clock() - (State.sessionStart or os.clock())),
+        rimeCoins = State.rimeValue,
+        rimeEarned = State.rimeEarned or 0,
     }
 end
 
@@ -2236,7 +2758,7 @@ function Auto.Destroy()
     if State.ui then
         State.ui:Destroy()
         State.ui = nil
-        State.label = nil
+        State.uiRefs = nil
     end
     if env.RimeAuto == Auto then
         env.RimeAuto = nil
