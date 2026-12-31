@@ -106,6 +106,7 @@ local CFG = {
     HoverHeight = 14.0,
     HighHover = false, -- true climbs to boss root height; boss contact kills at that altitude
     HoverAboveBoss = 3,
+    BossMelee = 44,
     SuperOptimize = true,
     CleanupInterval = 0.75,
     InstantRetry = true,
@@ -116,6 +117,11 @@ local CFG = {
     KillAura = true,
     KillAuraRange = 30,
     KillAuraSwitch = 0.16,
+    Circle = true,
+    CircleSpeedBoss = 72,
+    CircleSpeedCrystal = 52,
+    CircleRadiusBoss = 16,
+    CircleRadiusCrystal = 7,
 }
 
 local Auto = {}
@@ -180,6 +186,10 @@ local State = {
     lastRestartCheck = 0,
     lastRestartClick = 0,
     restartClicks = 0,
+    orbitDir = 1,
+    orbitFlipAt = 0,
+    circling = false,
+    circleSpeed = 72,
 }
 
 -- Reused flat circle buffer: zero allocations per decision tick.
@@ -502,7 +512,7 @@ local SENT_SPEED = M.Sentinels.Speed or 60
 local SENT_RANGE = M.Sentinels.Range or 220
 local SENT_HIT = (M.Sentinels.HitRadius or 3.5) + CFG.Pad
 local STAL_R = M.Stalactites.Radius + CFG.Pad
-local CYCLONE_R = (M.Cyclone.Radius or 14) + CFG.Pad + 40
+local CYCLONE_R = (M.Cyclone.Radius or 14) + CFG.Pad + 12
 local GAZE_R = (M.Gaze.Radius or 22) + CFG.Pad + 6
 
 local function buildCircles(tf, now)
@@ -775,6 +785,7 @@ local function chooseTarget(now, pos, bossPos, hpRatio)
             local sx, sz = math.sin(ang), math.cos(ang)
             add(bossPos.X + sx * CFG.OrbitRadius, bossPos.Z + sz * CFG.OrbitRadius, "orbit")
             add(bossPos.X + sx * CFG.OrbitRadius2, bossPos.Z + sz * CFG.OrbitRadius2, "orbit2")
+            add(bossPos.X + sx * 40, bossPos.Z + sz * 40, "orbit3")
         end
     end
 
@@ -808,7 +819,7 @@ local function chooseTarget(now, pos, bossPos, hpRatio)
         if bossPos then
             local dB = dist2D(cand.pos, bossPos)
             if dB > CFG.BossMelee then
-                score = score + (dB - CFG.BossMelee) * 3.5
+                score = score + (dB - CFG.BossMelee) * 12
             elseif dB < 11 then
                 score = score + (11 - dB) * 2
             else
@@ -1358,7 +1369,7 @@ local function scanKillAura(pos, now)
     return State.auraTarget
 end
 
-local function getEvadeTarget(pos, closeGuard, now)
+local function getEvadeTarget(pos, closeGuard, now, bossXZ)
     local actors = workspace:FindFirstChild("FrostDragonActors")
     if not actors then
         State.evadeActor = nil
@@ -1367,14 +1378,22 @@ local function getEvadeTarget(pos, closeGuard, now)
 
     local chosen, isGaze = nil, false
 
-    -- Latched escape: keep circling the same actor until it disappears / lock expires.
+    -- Latched escape: circle the same actor while it is near the boss; drop latch if it wanders off.
     local latched = State.evadeActor
     if latched then
         if latched.Parent and now < (State.evadeUntil or 0)
             and latched:IsA("BasePart") and (latched.Name == "Cyclone" or latched.Name == "GazeTarget") then
-            chosen = latched
-            isGaze = latched.Name == "GazeTarget"
-            State.evadeUntil = math.max(State.evadeUntil or 0, now + 0.35)
+            local d = dist2D(pos, latched.Position)
+            local exitDist = latched.Name == "Cyclone" and 58 or 48
+            if bossXZ and latched.Name == "Cyclone" and dist2D(bossXZ, latched.Position) > 75 then
+                State.evadeActor = nil
+            elseif d < exitDist then
+                chosen = latched
+                isGaze = latched.Name == "GazeTarget"
+                State.evadeUntil = math.max(State.evadeUntil or 0, now + 0.3)
+            else
+                State.evadeActor = nil
+            end
         else
             State.evadeActor = nil
         end
@@ -1385,6 +1404,9 @@ local function getEvadeTarget(pos, closeGuard, now)
         for _, a in ipairs(actors:GetChildren()) do
             if a:IsA("BasePart") and (a.Name == "Cyclone" or a.Name == "GazeTarget") then
                 local d = dist2D(pos, a.Position)
+                if bossXZ and a.Name == "Cyclone" and dist2D(bossXZ, a.Position) > 75 then
+                    -- ignore far tornadoes; the boss is the objective
+                else
                 local threshold
                 if a.Name == "GazeTarget" then
                     threshold = 38
@@ -1395,6 +1417,7 @@ local function getEvadeTarget(pos, closeGuard, now)
                 end
                 if d < threshold and d < nd then
                     nearest, nd, nearestGaze = a, d, (a.Name == "GazeTarget")
+                end
                 end
             end
         end
@@ -1419,11 +1442,11 @@ local function getEvadeTarget(pos, closeGuard, now)
     else
         rx, rz = dx / d, dz / d
     end
-    local orbit = isGaze and 46 or 64
-    local radius = math.max(orbit, d + 14)
+    local orbit = isGaze and 30 or 34
+    local radius = math.max(orbit, d + 10)
     local tx = -rz
     local tz = rx
-    local lead = 0.75 * radius
+    local lead = 0.45 * radius
     local targetX = chosen.Position.X + rx * radius + tx * lead
     local targetZ = chosen.Position.Z + rz * radius + tz * lead
     return Vector3.new(targetX, 0, targetZ)
@@ -1709,6 +1732,38 @@ local function mainStep(dt)
         State.mode = "evade"
     end
 
+    -- Continuous circular strafe around the active anchor (crystal while breaking, otherwise boss).
+    -- Keeps moving so tornadoes/projectiles miss while still facing the target for M1/skills.
+    State.circling = false
+    if CFG.Circle and not evade and (State.score or 0) < 100 then
+        local anchor, cRadius, cSpeed = nil, nil, nil
+        if State.decMode == "crystal" and State.crystal then
+            anchor, cRadius, cSpeed = State.crystal, CFG.CircleRadiusCrystal, CFG.CircleSpeedCrystal
+        elseif (State.decMode == "orbit" or State.decMode == "orbit2" or State.decMode == "orbit3") and bossXZ then
+            anchor, cRadius, cSpeed = bossXZ, CFG.CircleRadiusBoss, CFG.CircleSpeedBoss
+        end
+        if anchor then
+            local rel = flat(root.Position - anchor)
+            local r = rel.Magnitude
+            local ang = r > 0.1 and math.atan2(rel.X, rel.Z) or 0
+            local dir = State.orbitDir or 1
+            local dtc = math.clamp(dt, 1 / 240, 0.05)
+            local chord = math.max(cSpeed * dtc, 2.2)
+            local nextAng = ang + dir * (chord / cRadius)
+            local cand = Vector3.new(anchor.X + math.sin(nextAng) * cRadius, 0, anchor.Z + math.cos(nextAng) * cRadius)
+            if pointDanger(cand, now + CFG.Lookahead) > 0 and now - (State.orbitFlipAt or 0) > 0.25 then
+                State.orbitDir = -dir
+                State.orbitFlipAt = now
+                nextAng = ang - dir * (chord / cRadius)
+                cand = Vector3.new(anchor.X + math.sin(nextAng) * cRadius, 0, anchor.Z + math.cos(nextAng) * cRadius)
+            end
+            State.target = cand
+            State.mode = State.decMode
+            State.circling = true
+            State.circleSpeed = cSpeed
+        end
+    end
+
     -- movement
     local pos = root.Position
     local face = State.faceTarget or bossXZ
@@ -1758,7 +1813,8 @@ local function mainStep(dt)
             local dz = State.target.Z - nz
             local mag = math.sqrt(dx * dx + dz * dz)
             if mag > 0.8 then
-                local step = math.min(mag, CFG.WalkSpeed * math.min(dt, 0.05))
+                local moveSpeed = State.circling and State.circleSpeed or CFG.WalkSpeed
+                local step = math.min(mag, moveSpeed * math.min(dt, 0.05))
                 nx = nx + (dx / mag) * step
                 nz = nz + (dz / mag) * step
             end
