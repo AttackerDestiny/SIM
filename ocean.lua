@@ -878,8 +878,9 @@ local function castBuffFromQueue(now)
     return true
 end
 
--- Safe-height skill planner: buffs are cast at safe altitude (range 50 covers
--- the boss from there), then the damage skill is cast during a short dive.
+-- Safe-height skill planner: buffs are cast at safe altitude as soon as they
+-- come off cooldown (no need to hold the short-cooldown damage skill for them),
+-- then the damage skill is cast every time it is ready during a short dive.
 local function updateSkillsSafe(now, dBoss, hpRatio)
     refreshSkillDefs(false)
     refreshSkillRanges()
@@ -897,43 +898,21 @@ local function updateSkillsSafe(now, dBoss, hpRatio)
     end
     State.nextComboAt = now + 0.06
 
-    local dmgReady = false
-    for i = 1, 3 do
-        local def = State.skillDefs[i]
-        if def and not def.support then
-            local ready = skillState(i)
-            if ready then
-                dmgReady = true
-            end
-        end
-    end
-    if not dmgReady then
-        return
-    end
-
     local readyBuffs = {}
-    local soonBuff = false
     local targetRadius = State.targetRadius or 0
     for i = 1, 3 do
         local def = State.skillDefs[i]
         if def and def.support then
-            local ready, cd = skillState(i)
+            local ready = skillState(i)
             local allowed = true
             if def.kind == "enraged" and (not CFG.UseEnraged or hpRatio < CFG.MinEnragedHp) then
                 allowed = false
             end
             local inBuffRange = dBoss <= ((def.baseRange or 50) + targetRadius)
-            if allowed and inBuffRange then
-                if ready then
-                    readyBuffs[#readyBuffs + 1] = i
-                elseif cd <= CFG.SkillSyncHold then
-                    soonBuff = true
-                end
+            if allowed and inBuffRange and ready then
+                readyBuffs[#readyBuffs + 1] = i
             end
         end
-    end
-    if soonBuff then
-        return
     end
     if #readyBuffs > 0 then
         table.sort(readyBuffs, function(a, b)
@@ -950,7 +929,18 @@ local function updateSkillsSafe(now, dBoss, hpRatio)
         State.nextCastAt = now
         return
     end
-    State.wantDive = true
+
+    local dmgReady = false
+    for i = 1, 3 do
+        local def = State.skillDefs[i]
+        if def and not def.support then
+            if skillState(i) then
+                dmgReady = true
+                break
+            end
+        end
+    end
+    State.wantDive = dmgReady
 end
 
 local function tryDiveDamageCast(now, dBoss, castPos)
@@ -1806,7 +1796,7 @@ local function mainStep(dt)
     elseif State.phase == "dive" then
         State.wantDive = false
         if not State.diveCast then
-            if newPos.Y <= diveY + 3.0 and dBoss3D <= (State.dmgRange or 0) - 0.2 then
+            if newPos.Y <= diveY + 1.2 and dBoss3D <= (State.dmgRange or 0) - 1.5 then
                 tryDiveDamageCast(now, dBoss3D, newPos)
             end
         end
