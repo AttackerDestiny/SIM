@@ -27,10 +27,18 @@ local CFG = {
     SafeOrbitSpeed = 80,
     DiveRadius = 8,
     VerticalSpeed = 600,
-    DiveHold = 0.35,
-    DiveSettle = 0.22,
-    DiveTimeout = 1.0,
-    SlashInterval = 0.22,
+    DiveHold = 0.22,
+    DiveSettleMin = 0.09,
+    DiveSettleMax = 0.26,
+    DiveSettleExtra = 0.06,
+    DiveClearPad = 6.0,
+    DiveAbortPad = 10.0,
+    DiveTimeout = 1.35,
+    PreDiveLead = 0.28,
+    BuffPreCastLead = 0.75,
+    BuffHoldWindow = 1.2,
+    BuffCastGap = 0.20,
+    SlashInterval = 0.20,
     AttackRange = 34,
     HazardPad = 18.0,
     HazardLookahead = 0.14,
@@ -83,7 +91,11 @@ local State = {
     divePreHp = 0,
     diveLowAt = nil,
     frozenPos = nil,
+    pingSec = 0.08,
+    diveSettle = 0.14,
+    lastPingSample = 0,
     enragedUntil = 0,
+    calamityUntil = 0,
     selfDrops = 0,
     bossHits = {},
     dropLog = {},
@@ -144,6 +156,16 @@ end
 
 local function serverNow()
     return workspace:GetServerTimeNow()
+end
+
+local function readPingSec()
+    local ok, value = pcall(function()
+        return game:GetService("Stats").Network.ServerStatsItem["Data Ping"]:GetValue()
+    end)
+    if ok and type(value) == "number" and value > 0 then
+        return value / 1000
+    end
+    return 0.08
 end
 
 local function flat(v)
@@ -910,8 +932,14 @@ local function castBuffFromQueue(now)
         if def.kind == "enraged" then
             local dur = def.mod and tonumber(def.mod.Duration) or 20
             State.enragedUntil = now + dur
+        elseif def.kind == "buff" then
+            local dur = 10
+            if def.mod then
+                dur = tonumber(def.mod.Duration) or tonumber(def.mod.CD) or 10
+            end
+            State.calamityUntil = now + dur
         end
-        State.nextCastAt = now + 0.24
+        State.nextCastAt = now + CFG.BuffCastGap
         return true
     elseif cd > 1.2 then
         table.remove(q, 1)
@@ -920,9 +948,9 @@ local function castBuffFromQueue(now)
     return true
 end
 
--- Safe-height skill planner: buffs are cast at safe altitude as soon as they
--- come off cooldown (no need to hold the short-cooldown damage skill for them),
--- then the damage skill is cast every time it is ready during a short dive.
+-- Safe-height skill planner: hold support buffs so they are cast right before
+-- the damage skill (maximising boosted Q hits), and start the dive early so
+-- the damage remote fires the instant its cooldown reaches zero.
 local function updateSkillsSafe(now, dBoss, hpRatio)
     refreshSkillDefs(false)
     refreshSkillRanges()
@@ -940,49 +968,71 @@ local function updateSkillsSafe(now, dBoss, hpRatio)
     end
     State.nextComboAt = now + 0.06
 
-    local readyBuffs = {}
-    local targetRadius = State.targetRadius or 0
-    for i = 1, 3 do
-        local def = State.skillDefs[i]
-        if def and def.support then
-            local ready = skillState(i)
-            local allowed = true
-            if def.kind == "enraged" and (not CFG.UseEnraged or hpRatio < CFG.MinEnragedHp) then
-                allowed = false
-            end
-            local inBuffRange = dBoss <= ((def.baseRange or 50) + targetRadius)
-            if allowed and inBuffRange and ready then
-                readyBuffs[#readyBuffs + 1] = i
-            end
-        end
-    end
-    if #readyBuffs > 0 then
-        table.sort(readyBuffs, function(a, b)
-            local ka, kb = State.skillDefs[a].kind, State.skillDefs[b].kind
-            if ka == kb then
-                return a < b
-            end
-            return ka == "buff"
-        end)
-        local q = State.castQueue
-        for _, idx in ipairs(readyBuffs) do
-            q[#q + 1] = idx
-        end
-        State.nextCastAt = now
-        return
-    end
-
     local dmgReady = false
+    local dmgRemain = 999
     for i = 1, 3 do
         local def = State.skillDefs[i]
         if def and not def.support then
-            if skillState(i) then
+            local ready, cd = skillState(i)
+            if ready then
                 dmgReady = true
-                break
+                dmgRemain = 0
+            elseif cd < dmgRemain then
+                dmgRemain = cd
             end
         end
     end
-    State.wantDive = dmgReady
+
+    local nearDamage = dmgReady or dmgRemain <= CFG.BuffPreCastLead
+    if nearDamage then
+        local readyBuffs = {}
+        local soonBuff = false
+        local targetRadius = State.targetRadius or 0
+        for i = 1, 3 do
+            local def = State.skillDefs[i]
+            if def and def.support then
+                local ready, cd = skillState(i)
+                local allowed = true
+                if LP:FindFirstChild("cantSupport") then
+                    allowed = false
+                end
+                if def.kind == "enraged" and (not CFG.UseEnraged or hpRatio < CFG.MinEnragedHp) then
+                    allowed = false
+                end
+                local inBuffRange = dBoss <= ((def.baseRange or 50) + targetRadius)
+                if allowed and inBuffRange then
+                    if ready then
+                        readyBuffs[#readyBuffs + 1] = i
+                    else
+                        local activeUntil = def.kind == "enraged" and State.enragedUntil or State.calamityUntil
+                        if now >= (activeUntil or 0) and cd <= CFG.BuffHoldWindow then
+                            soonBuff = true
+                        end
+                    end
+                end
+            end
+        end
+        if #readyBuffs > 0 then
+            table.sort(readyBuffs, function(a, b)
+                local ka, kb = State.skillDefs[a].kind, State.skillDefs[b].kind
+                if ka == kb then
+                    return a < b
+                end
+                return ka == "buff"
+            end)
+            local q = State.castQueue
+            for _, idx in ipairs(readyBuffs) do
+                q[#q + 1] = idx
+            end
+            State.nextCastAt = now
+            return
+        end
+        if soonBuff then
+            return
+        end
+    end
+
+    State.wantDive = dmgReady or dmgRemain <= CFG.PreDiveLead
 end
 
 local function tryDiveDamageCast(now, dBoss, castPos)
@@ -1388,6 +1438,7 @@ do
                     State.targetPoint = nil
                     State.orbitDir = 1
                     State.enragedUntil = 0
+                    State.calamityUntil = 0
                     State.phase = "safe"
                     State.wantDive = false
                     State.diveCast = false
@@ -1427,6 +1478,17 @@ do
         local rc = rej.OnClientEvent:Connect(function(name)
             State.rejected = (State.rejected or 0) + 1
             State.lastRejected = name
+            local idx = tonumber(string.match(tostring(name or ""), "^Skill(%d)$"))
+            if idx then
+                local def = State.skillDefs[idx]
+                if def then
+                    if def.kind == "enraged" then
+                        State.enragedUntil = 0
+                    elseif def.kind == "buff" then
+                        State.calamityUntil = 0
+                    end
+                end
+            end
         end)
         State.castConns[#State.castConns + 1] = rc
     end
@@ -1439,6 +1501,15 @@ local function mainStep(dt)
         return
     end
     local now = serverNow()
+    if now - (State.lastPingSample or 0) >= 0.5 then
+        State.lastPingSample = now
+        State.pingSec = readPingSec()
+        State.diveSettle = math.clamp(
+            State.pingSec + CFG.DiveSettleExtra,
+            CFG.DiveSettleMin,
+            CFG.DiveSettleMax
+        )
+    end
     autoClickRestart(now)
     handleInstantRetry(now)
 
@@ -1622,25 +1693,49 @@ local function mainStep(dt)
         if State.wantDive and now >= (State.diveCooldown or 0) and not attacking then
             local vert = math.abs(diveY - bossPos.Y)
             local eff = State.dmgRange
-            local maxHoriz = (eff and eff > vert) and math.sqrt(eff * eff - vert * vert) or 0
-            if maxHoriz >= 2 then
-                local dr = math.clamp(maxHoriz * 0.5, 2.5, CFG.DiveRadius)
+            local safeEff = (eff or 0) - 2.6
+            local maxHoriz = (safeEff > vert) and math.sqrt(safeEff * safeEff - vert * vert) or 0
+            if maxHoriz >= 2.5 then
                 local baseAng = math.atan2(pos.X - bossPos.X, pos.Z - bossPos.Z)
-                local chosen = nil
-                for _, off in ipairs({ 0, 0.35, -0.35, 0.7, -0.7, 1.05, -1.05, 1.4, -1.4 }) do
-                    local a = baseAng + off
-                    local x = bossPos.X + math.sin(a) * dr
-                    local z = bossPos.Z + math.cos(a) * dr
-                    local mx = (pos.X + x) * 0.5
-                    local mz = (pos.Z + z) * 0.5
-                    if not isDanger(x, z, hazards, 0) and not isDanger(mx, mz, hazards, 0) then
-                        chosen = a
-                        break
+                local prefer = math.min(CFG.DiveRadius, math.max(2.5, maxHoriz * 0.65))
+                local diveExtra = CFG.DiveClearPad - CFG.HazardPad
+                local chosenAngle, chosenR, bestScore = nil, nil, math.huge
+                local radii = {}
+                for _, r in ipairs({ 3, 5, 7, 9, 11, 13, 15 }) do
+                    if r <= maxHoriz - 0.3 then
+                        radii[#radii + 1] = r
                     end
                 end
-                if chosen then
-                    State.diveAngle = chosen
-                    State.diveRadius = dr
+                for _, r in ipairs(radii) do
+                    for ai = 0, 23 do
+                        local a = ai * math.pi / 12
+                        local x = bossPos.X + math.sin(a) * r
+                        local z = bossPos.Z + math.cos(a) * r
+                        if not isDanger(x, z, hazards, diveExtra) then
+                            local clearPath = true
+                            for _, t in ipairs({ 0.5, 0.75 }) do
+                                local px = pos.X + (x - pos.X) * t
+                                local pz = pos.Z + (z - pos.Z) * t
+                                if isDanger(px, pz, hazards, diveExtra) then
+                                    clearPath = false
+                                    break
+                                end
+                            end
+                            if clearPath then
+                                local da = math.abs(((a - baseAng + math.pi) % (2 * math.pi)) - math.pi)
+                                local score = da * 1.4 + math.abs(r - prefer) * 0.8 + r * 0.05
+                                if score < bestScore then
+                                    bestScore = score
+                                    chosenAngle = a
+                                    chosenR = r
+                                end
+                            end
+                        end
+                    end
+                end
+                if chosenAngle then
+                    State.diveAngle = chosenAngle
+                    State.diveRadius = chosenR
                     State.phase = "dive"
                     State.mode = "dive"
                     State.diveCast = false
@@ -1649,9 +1744,9 @@ local function mainStep(dt)
                     State.diveStartAt = now
                     State.diveLowAt = nil
                     State.divePoint = Vector3.new(
-                        bossPos.X + math.sin(chosen) * dr,
+                        bossPos.X + math.sin(chosenAngle) * chosenR,
                         0,
-                        bossPos.Z + math.cos(chosen) * dr
+                        bossPos.Z + math.cos(chosenAngle) * chosenR
                     )
                     State.wantDive = false
                     table.clear(State.castQueue)
@@ -1670,7 +1765,8 @@ local function mainStep(dt)
         State.targetPoint = State.divePoint
         local levModel = workspace.Mobs:FindFirstChild("Leviathan")
         local attacking = levModel and levModel:GetAttribute("Attacking") == true
-        if attacking or isDanger(pos.X, pos.Z, hazards, 2)
+        local abortExtra = CFG.DiveAbortPad - CFG.HazardPad
+        if attacking or isDanger(pos.X, pos.Z, hazards, abortExtra)
             or now - (State.diveStartAt or 0) > CFG.DiveTimeout then
             State.phase = "safe"
             State.mode = "safe"
@@ -1772,7 +1868,7 @@ local function mainStep(dt)
                 -- Let the server see the lowered position before firing the remote.
                 if not State.diveLowAt then
                     State.diveLowAt = now
-                elseif now - State.diveLowAt >= CFG.DiveSettle then
+                elseif now - State.diveLowAt >= (State.diveSettle or 0.14) then
                     tryDiveDamageCast(now, dBoss3D, newPos)
                 end
             else
