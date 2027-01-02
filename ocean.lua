@@ -16,6 +16,8 @@ end
 local LP = Players.LocalPlayer
 local boot = env.SIMAutoConfig or {}
 local Hardcore = boot.hardcore == true
+local Events = RS.Shared.Remotes.Events
+local attackRemote = Events:FindFirstChild("attack") or Events.attack
 
 local CFG = {
     FlySpeed = 235,
@@ -26,7 +28,9 @@ local CFG = {
     DiveRadius = 8,
     VerticalSpeed = 600,
     DiveHold = 0.35,
+    DiveSettle = 0.22,
     DiveTimeout = 1.0,
+    SlashInterval = 0.22,
     AttackRange = 34,
     HazardPad = 18.0,
     HazardLookahead = 0.14,
@@ -77,6 +81,7 @@ local State = {
     diveAngle = 0,
     divePoint = nil,
     divePreHp = 0,
+    diveLowAt = nil,
     frozenPos = nil,
     enragedUntil = 0,
     selfDrops = 0,
@@ -111,7 +116,10 @@ local State = {
     nextComboAt = 0,
     holdingMouse = false,
     nextMouseAt = 0,
+    nextSlashAt = 0,
     lastSkill = nil,
+    rejected = 0,
+    lastRejected = nil,
     hoverRoot = nil,
     flyChar = nil,
     stableChar = nil,
@@ -846,6 +854,40 @@ local function refreshSkillRanges()
     State.dmgRange = primary
 end
 
+-- Direct skill activation through the game's own attack remote. This works on
+-- Arceus X / Android where simulated key presses are ignored, and on desktop.
+local function castSkillRemote(idx, def)
+    local skillName = "Skill" .. idx
+    local pred = nil
+    pcall(function()
+        if not State.abilityConfig then
+            State.abilityConfig = require(RS.Shared.AbilityConfig)
+        end
+        if not State.skillMover then
+            State.skillMover = require(RS.Shared.Client.SkillMover)
+        end
+        if State.abilityConfig and State.skillMover and def then
+            local cfg = State.abilityConfig.Resolve(def.name, LP.Stats.Rune.Value)
+            if cfg then
+                local ok, p = pcall(State.skillMover.Predict, skillName, cfg, 0)
+                if ok then
+                    pred = p
+                end
+            end
+        end
+    end)
+    local ok = pcall(function()
+        attackRemote:FireServer("Skill", skillName, nil, pred)
+    end)
+    if not ok then
+        if def then
+            pressKey(def.key)
+        end
+        return false
+    end
+    return true
+end
+
 local function castBuffFromQueue(now)
     local q = State.castQueue
     if #q == 0 then
@@ -863,7 +905,7 @@ local function castBuffFromQueue(now)
     local ready, cd = skillState(idx)
     if ready then
         table.remove(q, 1)
-        pressKey(def.key)
+        castSkillRemote(idx, def)
         State.lastSkill = def.key
         if def.kind == "enraged" then
             local dur = def.mod and tonumber(def.mod.Duration) or 20
@@ -957,7 +999,7 @@ local function tryDiveDamageCast(now, dBoss, castPos)
         if def and not def.support then
             local ready, cd = skillState(i)
             if ready and dBoss <= (def.effRange or 0) - 0.25 then
-                pressKey(def.key)
+                castSkillRemote(i, def)
                 State.lastSkill = def.key
                 State.diveCast = true
                 State.diveCastAt = now
@@ -1350,6 +1392,7 @@ do
                     State.wantDive = false
                     State.diveCast = false
                     State.frozenPos = nil
+                    State.diveLowAt = nil
                 end
                 if payload.status == "Victory" then
                     if prev ~= "Victory" then
@@ -1379,6 +1422,14 @@ do
     pcall(function()
         raidState:FireServer("Snapshot")
     end)
+    local rej = Events:FindFirstChild("AbilityRejected")
+    if rej and rej:IsA("RemoteEvent") then
+        local rc = rej.OnClientEvent:Connect(function(name)
+            State.rejected = (State.rejected or 0) + 1
+            State.lastRejected = name
+        end)
+        State.castConns[#State.castConns + 1] = rc
+    end
 end
 
 -- Main loop -----------------------------------------------------------------
@@ -1596,6 +1647,7 @@ local function mainStep(dt)
                     State.diveCastAt = 0
                     State.diveEndAt = 0
                     State.diveStartAt = now
+                    State.diveLowAt = nil
                     State.divePoint = Vector3.new(
                         bossPos.X + math.sin(chosen) * dr,
                         0,
@@ -1624,6 +1676,7 @@ local function mainStep(dt)
             State.mode = "safe"
             State.diveCast = false
             State.frozenPos = nil
+            State.diveLowAt = nil
             State.diveCooldown = now + 0.3
             State.wantDive = false
             releaseMouse()
@@ -1716,7 +1769,14 @@ local function mainStep(dt)
         State.wantDive = false
         if not State.diveCast then
             if newPos.Y <= diveY + 1.0 and dBoss3D <= (State.dmgRange or 0) - 2.5 then
-                tryDiveDamageCast(now, dBoss3D, newPos)
+                -- Let the server see the lowered position before firing the remote.
+                if not State.diveLowAt then
+                    State.diveLowAt = now
+                elseif now - State.diveLowAt >= CFG.DiveSettle then
+                    tryDiveDamageCast(now, dBoss3D, newPos)
+                end
+            else
+                State.diveLowAt = nil
             end
         end
         if State.diveCast and now >= (State.diveEndAt or 0) then
@@ -1724,6 +1784,7 @@ local function mainStep(dt)
             State.mode = "safe"
             State.diveCooldown = now + 0.15
             State.frozenPos = nil
+            State.diveLowAt = nil
             releaseMouse()
         end
     end
@@ -1731,6 +1792,12 @@ local function mainStep(dt)
     local holdRange = math.max((State.dmgRange or 20) + 2, 18)
     if State.phase == "dive" and dBoss3D <= holdRange then
         ensureMouseHold(now)
+        if now >= (State.nextSlashAt or 0) then
+            State.nextSlashAt = now + CFG.SlashInterval
+            pcall(function()
+                attackRemote:FireServer("Slash")
+            end)
+        end
     else
         releaseMouse()
     end
@@ -1832,6 +1899,8 @@ function Auto.GetState()
         deathLog = table.move(State.deathLog or {}, 1, #(State.deathLog or {}), 1, {}),
         lastSkill = State.lastSkill,
         castQueue = #(State.castQueue or {}),
+        rejected = State.rejected or 0,
+        lastRejected = State.lastRejected,
         uptime = math.max(0, os.clock() - (State.sessionStart or os.clock())),
         rimeCoins = State.rimeValue or getRimeCoins(),
         dist = State.dist,

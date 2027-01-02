@@ -792,6 +792,7 @@ local State = {
     pendingSkillUntil = 0,
     nextSkillAt = 0,
     nextMouseAt = 0,
+    nextSlashAt = 0,
     lastDecision = 0,
     baseWalkSpeed = 16,
     circleCount = 0,
@@ -2235,6 +2236,44 @@ local function pressKey(key)
     end)
 end
 
+local function isMobileExecutor()
+    if UIS.TouchEnabled and not UIS.KeyboardEnabled then
+        return true
+    end
+    local ok, name = pcall(function()
+        return identifyexecutor and identifyexecutor()
+    end)
+    if ok and type(name) == "string" then
+        local n = name:lower()
+        if n:find("arceus", 1, true) or n:find("delta", 1, true) or n:find("fluxus", 1, true)
+            or n:find("codex", 1, true) or n:find("hydrogen", 1, true) or n:find("trigon", 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
+local function castSkillRemoteSlot(slot)
+    local ev = RS.Shared.Remotes.Events:FindFirstChild("attack")
+    if not ev then
+        return false
+    end
+    local ok = pcall(function()
+        ev:FireServer("Skill", "Skill" .. slot, nil, nil)
+    end)
+    return ok
+end
+
+local function fireSlashRemote()
+    local ev = RS.Shared.Remotes.Events:FindFirstChild("attack")
+    if not ev then
+        return
+    end
+    pcall(function()
+        ev:FireServer("Slash")
+    end)
+end
+
 local function skillReady()
     local p = LocalPlayer
     local stats = p:FindFirstChild("Stats")
@@ -3088,7 +3127,13 @@ local function mainStep(dt)
     -- attack once near boss (or the crystal)
     local dBoss = dist2D(pos, face)
     if dBoss <= CFG.SkillRange then
-        if not State.holdingMouse or now >= State.nextMouseAt then
+        local mobileExec = isMobileExecutor()
+        if mobileExec then
+            if now >= (State.nextSlashAt or 0) then
+                State.nextSlashAt = now + 0.22
+                fireSlashRemote()
+            end
+        elseif not State.holdingMouse or now >= State.nextMouseAt then
             State.holdingMouse = false
             startMouseHold()
             State.nextMouseAt = now + 2.0
@@ -3096,7 +3141,10 @@ local function mainStep(dt)
         if now >= State.nextSkillAt and now >= State.pendingSkillUntil then
             local key = skillReady()
             if key then
-                pressKey(key)
+                local slot = State.skillCursor or 1
+                if not (mobileExec and castSkillRemoteSlot(slot)) then
+                    pressKey(key)
+                end
                 State.pendingSkillUntil = now + 0.35
                 State.nextSkillAt = now + 0.12
                 State.lastSkill = key
