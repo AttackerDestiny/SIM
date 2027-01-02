@@ -26,11 +26,11 @@ local CFG = {
     SafeOrbitRadius = 14,
     SafeOrbitSpeed = 80,
     DiveRadius = 8,
-    VerticalSpeed = 600,
+    VerticalSpeed = 800,
     DiveHold = 0.22,
-    DiveSettleMin = 0.22,
-    DiveSettleMax = 0.32,
-    DiveSettleExtra = 0.14,
+    DiveSettleMin = 0.18,
+    DiveSettleMax = 0.30,
+    DiveSettleExtra = 0.12,
     DiveClearPad = 6.0,
     DiveAbortPad = 10.0,
     DiveTimeout = 1.35,
@@ -44,7 +44,7 @@ local CFG = {
     AttackOrbitSpeed = 55,
     AttackHeight = 7.0,
     AttackRangeMargin = 0.8,
-    CastFreeze = 0.10,
+    CastFreeze = 0.08,
     AttackRange = 34,
     HazardPad = 18.0,
     HazardLookahead = 0.14,
@@ -54,7 +54,9 @@ local CFG = {
     CenterRadius = 105,
     DecisionInterval = 0.035,
     SkillSyncHold = 1.25,
-    MinEnragedHp = 0.205,
+    MinEnragedHp = 0.24,
+    EmergencyHp = 0.15,
+    EmergencyRecoverHp = 0.24,
     UseEnraged = not (boot and boot.useEnraged == false),
     InstantRetry = true,
     RetryDelay = 0.35,
@@ -149,6 +151,8 @@ local State = {
     qMisses = 0,
     qMissLog = {},
     pendingCast = nil,
+    emergency = false,
+    emergencyLog = {},
     hoverRoot = nil,
     flyChar = nil,
     stableChar = nil,
@@ -1642,6 +1646,23 @@ local function mainStep(dt)
         State.anchoredRoot = nil
     end
 
+    local enrActive = now < (State.enragedUntil or 0)
+    if not State.emergency then
+        if hpRatio < CFG.EmergencyHp then
+            State.emergency = true
+            State.emergencyLog[#State.emergencyLog + 1] = string.format("t=%.0f low hp=%.1fM", now, hum.Health / 1e6)
+            if #State.emergencyLog > 8 then
+                table.remove(State.emergencyLog, 1)
+            end
+        end
+    elseif hpRatio >= CFG.EmergencyRecoverHp and not enrActive then
+        State.emergency = false
+        State.emergencyLog[#State.emergencyLog + 1] = string.format("t=%.0f recovered hp=%.1fM", now, hum.Health / 1e6)
+        if #State.emergencyLog > 8 then
+            table.remove(State.emergencyLog, 1)
+        end
+    end
+
     local target = getTarget(root.Position)
     if not target then
         State.active = false
@@ -1712,6 +1733,13 @@ local function mainStep(dt)
     -- right around the damage skill cooldown. No hazard gating so Q fires every
     -- cooldown; low exposure is only ~0.25s per 5s cycle.
     local pos = root.Position
+    if State.emergency then
+        State.phase = "safe"
+        State.mode = "safe"
+        State.frozenPos = nil
+        State.wantDive = false
+        releaseMouse()
+    end
     if State.phase ~= "dive" then
         State.phase = "safe"
         State.mode = "safe"
@@ -1724,9 +1752,34 @@ local function mainStep(dt)
             0,
             anchor.Z + math.cos(nextAng) * safeOrbitRadius
         )
-        if State.wantDive and now >= (State.diveCooldown or 0) then
+        if State.wantDive and not State.emergency and now >= (State.diveCooldown or 0) then
             local baseAng = math.atan2(pos.X - bossPos.X, pos.Z - bossPos.Z)
-            State.diveAngle = baseAng
+            -- Prefer a dive angle whose low point is clear of live red fills.
+            -- Never wait: if all angles are covered, dive anyway (hits are allowed).
+            local chosenAngle = baseAng
+            local found = false
+            local diveExtra = CFG.DiveClearPad - CFG.HazardPad
+            for pass = 1, 2 do
+                local extra = pass == 1 and diveExtra or -CFG.HazardPad
+                local bestDa = math.huge
+                for ai = 0, 23 do
+                    local a = ai * math.pi / 12
+                    local x = bossPos.X + math.sin(a) * attackRadius
+                    local z = bossPos.Z + math.cos(a) * attackRadius
+                    if not isDanger(x, z, hazards, extra) then
+                        local da = math.abs(((a - baseAng + math.pi) % (2 * math.pi)) - math.pi)
+                        if da < bestDa then
+                            bestDa = da
+                            chosenAngle = a
+                            found = true
+                        end
+                    end
+                end
+                if found then
+                    break
+                end
+            end
+            State.diveAngle = chosenAngle
             State.diveRadius = attackRadius
             State.phase = "dive"
             State.mode = "dive"
@@ -1736,9 +1789,9 @@ local function mainStep(dt)
             State.diveLowAt = nil
             State.frozenPos = nil
             State.divePoint = Vector3.new(
-                bossPos.X + math.sin(baseAng) * attackRadius,
+                bossPos.X + math.sin(chosenAngle) * attackRadius,
                 0,
-                bossPos.Z + math.cos(baseAng) * attackRadius
+                bossPos.Z + math.cos(chosenAngle) * attackRadius
             )
             State.wantDive = false
         end
@@ -1864,7 +1917,9 @@ local function mainStep(dt)
         State.pendingCast = nil
     end
 
-    if State.phase == "safe" then
+    if State.emergency then
+        State.wantDive = false
+    elseif State.phase == "safe" then
         updateSkillsSafe(now, dBoss3D, hpRatio)
     elseif State.phase == "dive" then
         State.wantDive = false
@@ -2010,6 +2065,8 @@ function Auto.GetState()
         lastRejected = State.lastRejected,
         clearSeconds = State.lastClearSeconds,
         clearLog = table.move(State.clearLog or {}, 1, #(State.clearLog or {}), 1, {}),
+        emergency = State.emergency == true,
+        emergencyLog = table.move(State.emergencyLog or {}, 1, #(State.emergencyLog or {}), 1, {}),
         qAttempts = State.qAttempts or 0,
         qHits = State.qHits or 0,
         qMisses = State.qMisses or 0,
