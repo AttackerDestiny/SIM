@@ -28,9 +28,9 @@ local CFG = {
     DiveRadius = 8,
     VerticalSpeed = 600,
     DiveHold = 0.22,
-    DiveSettleMin = 0.09,
-    DiveSettleMax = 0.26,
-    DiveSettleExtra = 0.06,
+    DiveSettleMin = 0.22,
+    DiveSettleMax = 0.32,
+    DiveSettleExtra = 0.14,
     DiveClearPad = 6.0,
     DiveAbortPad = 10.0,
     DiveTimeout = 1.35,
@@ -38,7 +38,13 @@ local CFG = {
     BuffPreCastLead = 0.75,
     BuffHoldWindow = 1.2,
     BuffCastGap = 0.20,
+    BuffRejectBackoff = 0.8,
     SlashInterval = 0.20,
+    AttackRadius = 6.0,
+    AttackOrbitSpeed = 55,
+    AttackHeight = 7.0,
+    AttackRangeMargin = 0.8,
+    CastFreeze = 0.10,
     AttackRange = 34,
     HazardPad = 18.0,
     HazardLookahead = 0.14,
@@ -48,7 +54,7 @@ local CFG = {
     CenterRadius = 105,
     DecisionInterval = 0.035,
     SkillSyncHold = 1.25,
-    MinEnragedHp = 0.17,
+    MinEnragedHp = 0.205,
     UseEnraged = not (boot and boot.useEnraged == false),
     InstantRetry = true,
     RetryDelay = 0.35,
@@ -93,7 +99,13 @@ local State = {
     frozenPos = nil,
     pingSec = 0.08,
     diveSettle = 0.14,
+    preDiveLead = CFG.PreDiveLead,
+    buffLead = CFG.BuffPreCastLead,
     lastPingSample = 0,
+    buffBlockUntil = 0,
+    roundStartAt = nil,
+    lastClearSeconds = nil,
+    clearLog = {},
     enragedUntil = 0,
     calamityUntil = 0,
     selfDrops = 0,
@@ -132,6 +144,11 @@ local State = {
     lastSkill = nil,
     rejected = 0,
     lastRejected = nil,
+    qAttempts = 0,
+    qHits = 0,
+    qMisses = 0,
+    qMissLog = {},
+    pendingCast = nil,
     hoverRoot = nil,
     flyChar = nil,
     stableChar = nil,
@@ -983,9 +1000,10 @@ local function updateSkillsSafe(now, dBoss, hpRatio)
         end
     end
 
-    local nearDamage = dmgReady or dmgRemain <= CFG.BuffPreCastLead
+    local nearDamage = dmgReady or dmgRemain <= (State.buffLead or CFG.BuffPreCastLead)
     if nearDamage then
         local readyBuffs = {}
+        local buffBackoff = now < (State.buffBlockUntil or 0)
         local soonBuff = false
         local targetRadius = State.targetRadius or 0
         for i = 1, 3 do
@@ -1000,7 +1018,7 @@ local function updateSkillsSafe(now, dBoss, hpRatio)
                     allowed = false
                 end
                 local inBuffRange = dBoss <= ((def.baseRange or 50) + targetRadius)
-                if allowed and inBuffRange then
+                if allowed and inBuffRange and not buffBackoff then
                     if ready then
                         readyBuffs[#readyBuffs + 1] = i
                     else
@@ -1032,7 +1050,7 @@ local function updateSkillsSafe(now, dBoss, hpRatio)
         end
     end
 
-    State.wantDive = dmgReady or dmgRemain <= CFG.PreDiveLead
+    State.wantDive = dmgReady or dmgRemain <= (State.preDiveLead or CFG.PreDiveLead)
 end
 
 local function tryDiveDamageCast(now, dBoss, castPos)
@@ -1056,6 +1074,14 @@ local function tryDiveDamageCast(now, dBoss, castPos)
                 State.diveEndAt = now + CFG.DiveHold
                 State.frozenPos = castPos
                 State.nextCastAt = now + 0.32
+                State.qAttempts = (State.qAttempts or 0) + 1
+                if State.targetHum and State.targetHum.Parent then
+                    State.pendingCast = {
+                        hum = State.targetHum,
+                        hp = State.targetHum.Health,
+                        at = now,
+                    }
+                end
                 return true
             end
         end
@@ -1433,6 +1459,8 @@ do
                 State.raidStatus = payload.status
                 if payload.status == "Running" and prev ~= "Running" then
                     State.attempts = (State.attempts or 0) + 1
+                    State.roundStartAt = now
+                    State.buffBlockUntil = 0
                     table.clear(State.castQueue)
                     State.lastSkill = nil
                     State.targetPoint = nil
@@ -1448,6 +1476,15 @@ do
                 if payload.status == "Victory" then
                     if prev ~= "Victory" then
                         recordWin(State.raidRound or payload.round)
+                        if State.roundStartAt then
+                            State.lastClearSeconds = now - State.roundStartAt
+                            State.clearLog[#State.clearLog + 1] = string.format(
+                                "r%s %.1fs", tostring(State.raidRound), State.lastClearSeconds
+                            )
+                            if #State.clearLog > 10 then
+                                table.remove(State.clearLog, 1)
+                            end
+                        end
                     end
                     State.finishReason = "Victory"
                 elseif payload.status == "Failed" then
@@ -1487,6 +1524,9 @@ do
                     elseif def.kind == "buff" then
                         State.calamityUntil = 0
                     end
+                    if def.support then
+                        State.buffBlockUntil = serverNow() + CFG.BuffRejectBackoff
+                    end
                 end
             end
         end)
@@ -1509,6 +1549,8 @@ local function mainStep(dt)
             CFG.DiveSettleMin,
             CFG.DiveSettleMax
         )
+        State.preDiveLead = math.clamp(State.diveSettle + 0.10, 0.18, 0.40)
+        State.buffLead = math.clamp(State.preDiveLead + CFG.BuffCastGap + 0.35, 0.60, 1.00)
     end
     autoClickRestart(now)
     handleInstantRetry(now)
@@ -1621,6 +1663,7 @@ local function mainStep(dt)
 
     State.active = true
     State.targetName = target.model.Name
+    State.targetHum = target.hum
     State.targetRadius = target.radius or 0
     State.bossMax = target.hum.MaxHealth
     State.bossHp = target.hum.Health
@@ -1647,25 +1690,15 @@ local function mainStep(dt)
     local bossAnchor = Vector3.new(target.root.Position.X, 0, target.root.Position.Z)
     local anchor = bossAnchor
     State.centerActive = false
-    if State.arenaCenter and target.model.Name == "Leviathan" then
-        State.centerActive = true
-        local ox = State.arenaCenter.X - bossAnchor.X
-        local oz = State.arenaCenter.Z - bossAnchor.Z
-        local dd = math.sqrt(ox * ox + oz * oz)
-        if dd > 2 then
-            -- Orbit a point biased toward the arena middle so the boss follows us
-            -- back to the centre instead of drifting into a corner.
-            local pull = math.min(0.3, dd * 0.0025)
-            anchor = Vector3.new(bossAnchor.X + ox * pull, 0, bossAnchor.Z + oz * pull)
-        end
-    end
+    refreshSkillRanges()
+    local attackRadius = CFG.AttackRadius
+    local attackHeight = CFG.AttackHeight
 
     local groundRoot = State.groundRootY or 362.0
     local safeY = groundRoot + CFG.SafeHover
     local bossPos = target.root.Position
-    -- Dive close to the target's root height so the damage skill is well inside
-    -- its real 3D target range for both Leviathan and ground-level Statues.
-    local diveY = math.max(groundRoot + 4.0, bossPos.Y + 4.0)
+    local safeOrbitRadius = CFG.SafeOrbitRadius
+    local safeOrbitSpeed = CFG.SafeOrbitSpeed
 
     if now - (State.lastDecision or 0) >= CFG.DecisionInterval then
         State.lastDecision = now
@@ -1675,105 +1708,55 @@ local function mainStep(dt)
     end
     local hazards = State.hazardsList or {}
 
-    if State.phase == "safe" then
+    -- Timed attack dive: safe orbit otherwise, dive only for the cast window
+    -- right around the damage skill cooldown. No hazard gating so Q fires every
+    -- cooldown; low exposure is only ~0.25s per 5s cycle.
+    local pos = root.Position
+    if State.phase ~= "dive" then
+        State.phase = "safe"
         State.mode = "safe"
-        local pos = root.Position
         local relX = pos.X - anchor.X
         local relZ = pos.Z - anchor.Z
         local ang = math.atan2(relX, relZ)
-        local nextAng = ang + (State.orbitDir or 1) * (CFG.SafeOrbitSpeed * math.min(dt, 0.05) / CFG.SafeOrbitRadius)
+        local nextAng = ang + (State.orbitDir or 1) * (safeOrbitSpeed * math.min(dt, 0.05) / safeOrbitRadius)
         State.targetPoint = Vector3.new(
-            anchor.X + math.sin(nextAng) * CFG.SafeOrbitRadius,
+            anchor.X + math.sin(nextAng) * safeOrbitRadius,
             0,
-            anchor.Z + math.cos(nextAng) * CFG.SafeOrbitRadius
+            anchor.Z + math.cos(nextAng) * safeOrbitRadius
         )
-        -- Start a short dive once buffs are done and the arena is completely clear.
-        local levModel = workspace.Mobs:FindFirstChild("Leviathan")
-        local attacking = levModel and levModel:GetAttribute("Attacking") == true
-        if State.wantDive and now >= (State.diveCooldown or 0) and not attacking then
-            local vert = math.abs(diveY - bossPos.Y)
-            local eff = State.dmgRange
-            local safeEff = (eff or 0) - 2.6
-            local maxHoriz = (safeEff > vert) and math.sqrt(safeEff * safeEff - vert * vert) or 0
-            if maxHoriz >= 2.5 then
-                local baseAng = math.atan2(pos.X - bossPos.X, pos.Z - bossPos.Z)
-                local prefer = math.min(CFG.DiveRadius, math.max(2.5, maxHoriz * 0.65))
-                local diveExtra = CFG.DiveClearPad - CFG.HazardPad
-                local chosenAngle, chosenR, bestScore = nil, nil, math.huge
-                local radii = {}
-                for _, r in ipairs({ 3, 5, 7, 9, 11, 13, 15 }) do
-                    if r <= maxHoriz - 0.3 then
-                        radii[#radii + 1] = r
-                    end
-                end
-                for _, r in ipairs(radii) do
-                    for ai = 0, 23 do
-                        local a = ai * math.pi / 12
-                        local x = bossPos.X + math.sin(a) * r
-                        local z = bossPos.Z + math.cos(a) * r
-                        if not isDanger(x, z, hazards, diveExtra) then
-                            local clearPath = true
-                            for _, t in ipairs({ 0.5, 0.75 }) do
-                                local px = pos.X + (x - pos.X) * t
-                                local pz = pos.Z + (z - pos.Z) * t
-                                if isDanger(px, pz, hazards, diveExtra) then
-                                    clearPath = false
-                                    break
-                                end
-                            end
-                            if clearPath then
-                                local da = math.abs(((a - baseAng + math.pi) % (2 * math.pi)) - math.pi)
-                                local score = da * 1.4 + math.abs(r - prefer) * 0.8 + r * 0.05
-                                if score < bestScore then
-                                    bestScore = score
-                                    chosenAngle = a
-                                    chosenR = r
-                                end
-                            end
-                        end
-                    end
-                end
-                if chosenAngle then
-                    State.diveAngle = chosenAngle
-                    State.diveRadius = chosenR
-                    State.phase = "dive"
-                    State.mode = "dive"
-                    State.diveCast = false
-                    State.diveCastAt = 0
-                    State.diveEndAt = 0
-                    State.diveStartAt = now
-                    State.diveLowAt = nil
-                    State.divePoint = Vector3.new(
-                        bossPos.X + math.sin(chosenAngle) * chosenR,
-                        0,
-                        bossPos.Z + math.cos(chosenAngle) * chosenR
-                    )
-                    State.wantDive = false
-                    table.clear(State.castQueue)
-                end
-            end
+        if State.wantDive and now >= (State.diveCooldown or 0) then
+            local baseAng = math.atan2(pos.X - bossPos.X, pos.Z - bossPos.Z)
+            State.diveAngle = baseAng
+            State.diveRadius = attackRadius
+            State.phase = "dive"
+            State.mode = "dive"
+            State.diveCast = false
+            State.diveCastAt = 0
+            State.diveStartAt = now
+            State.diveLowAt = nil
+            State.frozenPos = nil
+            State.divePoint = Vector3.new(
+                bossPos.X + math.sin(baseAng) * attackRadius,
+                0,
+                bossPos.Z + math.cos(baseAng) * attackRadius
+            )
+            State.wantDive = false
         end
-    elseif State.phase == "dive" then
+    else
         State.mode = "dive"
-        local pos = root.Position
-        local dr = State.diveRadius or CFG.DiveRadius
+        local dr = State.diveRadius or attackRadius
         State.divePoint = Vector3.new(
             bossPos.X + math.sin(State.diveAngle or 0) * dr,
             0,
             bossPos.Z + math.cos(State.diveAngle or 0) * dr
         )
         State.targetPoint = State.divePoint
-        local levModel = workspace.Mobs:FindFirstChild("Leviathan")
-        local attacking = levModel and levModel:GetAttribute("Attacking") == true
-        local abortExtra = CFG.DiveAbortPad - CFG.HazardPad
-        if attacking or isDanger(pos.X, pos.Z, hazards, abortExtra)
-            or now - (State.diveStartAt or 0) > CFG.DiveTimeout then
+        if now - (State.diveStartAt or 0) > CFG.DiveTimeout then
             State.phase = "safe"
             State.mode = "safe"
             State.diveCast = false
             State.frozenPos = nil
-            State.diveLowAt = nil
-            State.diveCooldown = now + 0.3
+            State.diveCooldown = now + 0.15
             State.wantDive = false
             releaseMouse()
         end
@@ -1815,11 +1798,9 @@ local function mainStep(dt)
     local pos = root.Position
     local anchorPos = target.root.Position
     local ao = ensureFacing(char, root)
-    local frozen = State.phase == "dive" and State.diveCast and State.frozenPos ~= nil
-        and now < (State.diveEndAt or 0)
+    local frozen = State.frozenPos ~= nil and now < (State.freezeUntil or 0)
     local newPos
     if frozen then
-        -- Lock position and keep the body aimed at the boss while the skill lands.
         newPos = State.frozenPos
         root.CFrame = CFrame.lookAt(newPos, anchorPos)
     else
@@ -1835,16 +1816,11 @@ local function mainStep(dt)
                 nz = nz + (dz / mag) * step
             end
         end
-        local desiredY = State.phase == "dive" and diveY or safeY
-        if State.diveCast and State.diveEndAt and now >= State.diveEndAt then
-            desiredY = safeY
-        end
+        local desiredY = (State.phase == "dive") and (anchorPos.Y + attackHeight) or safeY
         local maxVy = CFG.VerticalSpeed * math.min(dt, 0.05)
         local newY = pos.Y + math.clamp(desiredY - pos.Y, -maxVy, maxVy)
         newPos = Vector3.new(nx, newY, nz)
         if (newPos - anchorPos).Magnitude > 0.4 then
-            -- Aim the whole body at the boss (including pitch), so damage skills fire
-            -- along the correct LookVector while orbiting at safe altitude or diving.
             root.CFrame = CFrame.lookAt(newPos, anchorPos)
         else
             root.CFrame = CFrame.new(newPos) * root.CFrame.Rotation
@@ -1859,28 +1835,63 @@ local function mainStep(dt)
 
     local dBoss3D = (newPos - anchorPos).Magnitude
     State.dist = dBoss3D
+    if State.frozenPos and now >= (State.freezeUntil or 0) then
+        State.frozenPos = nil
+    end
+
+    if State.pendingCast and now - State.pendingCast.at >= 0.65 then
+        local pc = State.pendingCast
+        local hit = false
+        if pc.hum then
+            if not pc.hum.Parent then
+                hit = true
+            else
+                hit = pc.hum.Health < pc.hp - 1e9 or pc.hum.Health <= 0
+            end
+        end
+        if hit then
+            State.qHits = (State.qHits or 0) + 1
+        else
+            State.qMisses = (State.qMisses or 0) + 1
+            State.qMissLog[#State.qMissLog + 1] = string.format(
+                "t=%.1f tgt=%s dist=%.1f y=%.1f",
+                pc.at, tostring(State.targetName), State.dist or -1, State.hp and 0 or 0
+            )
+            if #State.qMissLog > 10 then
+                table.remove(State.qMissLog, 1)
+            end
+        end
+        State.pendingCast = nil
+    end
+
     if State.phase == "safe" then
         updateSkillsSafe(now, dBoss3D, hpRatio)
     elseif State.phase == "dive" then
         State.wantDive = false
+        local lowY = anchorPos.Y + attackHeight
         if not State.diveCast then
-            if newPos.Y <= diveY + 1.0 and dBoss3D <= (State.dmgRange or 0) - 2.5 then
-                -- Let the server see the lowered position before firing the remote.
+            if newPos.Y <= lowY + 1.0 and dBoss3D <= (State.dmgRange or 0) - CFG.AttackRangeMargin then
                 if not State.diveLowAt then
                     State.diveLowAt = now
-                elseif now - State.diveLowAt >= (State.diveSettle or 0.14) then
-                    tryDiveDamageCast(now, dBoss3D, newPos)
+                    State.frozenPos = newPos
+                    State.freezeUntil = now + (State.diveSettle or 0.22)
+                end
+                if now - State.diveLowAt >= (State.diveSettle or 0.22)
+                    and now >= (State.nextCastAt or 0) then
+                    if tryDiveDamageCast(now, dBoss3D, newPos) then
+                        State.frozenPos = State.frozenPos or newPos
+                        State.freezeUntil = now + CFG.CastFreeze
+                    end
                 end
             else
                 State.diveLowAt = nil
             end
-        end
-        if State.diveCast and now >= (State.diveEndAt or 0) then
+        elseif now >= (State.freezeUntil or 0) then
             State.phase = "safe"
             State.mode = "safe"
-            State.diveCooldown = now + 0.15
             State.frozenPos = nil
             State.diveLowAt = nil
+            State.diveCooldown = now + 0.05
             releaseMouse()
         end
     end
@@ -1997,6 +2008,14 @@ function Auto.GetState()
         castQueue = #(State.castQueue or {}),
         rejected = State.rejected or 0,
         lastRejected = State.lastRejected,
+        clearSeconds = State.lastClearSeconds,
+        clearLog = table.move(State.clearLog or {}, 1, #(State.clearLog or {}), 1, {}),
+        qAttempts = State.qAttempts or 0,
+        qHits = State.qHits or 0,
+        qMisses = State.qMisses or 0,
+        qMissLog = table.move(State.qMissLog or {}, 1, #(State.qMissLog or {}), 1, {}),
+        preDiveLead = State.preDiveLead,
+        diveSettle = State.diveSettle,
         uptime = math.max(0, os.clock() - (State.sessionStart or os.clock())),
         rimeCoins = State.rimeValue or getRimeCoins(),
         dist = State.dist,
