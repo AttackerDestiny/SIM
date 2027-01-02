@@ -54,7 +54,7 @@ local CFG = {
     CenterRadius = 105,
     DecisionInterval = 0.035,
     SkillSyncHold = 1.25,
-    MinEnragedHp = 0.24,
+    MinEnragedHp = 0.205,
     EmergencyHp = 0.15,
     EmergencyRecoverHp = 0.24,
     UseEnraged = not (boot and boot.useEnraged == false),
