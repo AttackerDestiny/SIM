@@ -1,43 +1,97 @@
--- Rime Valley auto-join + auto-fight for RPG Simulator (place 2990100290 -> 128090070949482)
--- Uses the game's own Cast/Volley remotes and Motion modules so dodge geometry matches the boss.
+-- SIM auto: lobby UI + Rime Valley / Ocean Floor dispatch + Rime Valley engine.
+-- Place 2990100290 (hub) shows the dungeon toggles; Raids place runs the chosen engine.
 
 if game.PlaceId == 2990100290 then
-    -- Hub: fire the raid request straight from the menu logic (no portal walk) and queue self after teleport.
+    local Players = game:GetService("Players")
+    local UIS = game:GetService("UserInputService")
     local RS = game:GetService("ReplicatedStorage")
-    local fired = false
-    local ok, err = pcall(function()
-        RS.Shared.Remotes.Events.raidEvent:FireServer("Raid", "Rime Valley", false)
-        fired = true
-    end)
-    print("[RimeAuto] hub join fired:", ok, err)
-    task.spawn(function()
-        for _ = 1, 3 do
-            task.wait(2.5)
-            pcall(function()
-                RS.Shared.Remotes.Events.raidEvent:FireServer("Raid", "Rime Valley", false)
-            end)
-        end
-    end)
+    local env = (typeof(getgenv) == "function" and getgenv()) or _G
+    if type(env.SIMHubCleanup) == "function" then
+        pcall(env.SIMHubCleanup)
+    end
+
+    local LP = Players.LocalPlayer
     pcall(function()
-        local queueFn = queue_on_teleport
-        if type(queueFn) ~= "function" and type(getgenv) == "function" then
-            local g = getgenv()
-            if type(g) == "table" then
-                queueFn = g.queue_on_teleport or (g.syn and g.syn.queue_on_teleport)
+        local h = nil
+        if type(gethui) == "function" then
+            local ok, r = pcall(gethui)
+            if ok then
+                h = r
             end
         end
-        if type(queueFn) ~= "function" then
+        local old = h and h:FindFirstChild("SIMAutoHubUI")
+        if not old then
+            local pg = LP:FindFirstChild("PlayerGui")
+            old = pg and pg:FindFirstChild("SIMAutoHubUI")
+        end
+        if old then
+            old:Destroy()
+        end
+    end)
+    local state = {
+        dungeon = nil,
+        hardcore = false,
+        loopGen = 0,
+        connections = {},
+        ui = nil,
+        running = true,
+    }
+    local refs = {}
+
+    local function track(conn)
+        state.connections[#state.connections + 1] = conn
+        return conn
+    end
+
+    local function cleanup()
+        if not state.running then
+            return
+        end
+        state.running = false
+        state.loopGen = state.loopGen + 1
+        for _, c in ipairs(state.connections) do
+            pcall(function()
+                c:Disconnect()
+            end)
+        end
+        table.clear(state.connections)
+        if state.ui then
+            state.ui:Destroy()
+            state.ui = nil
+        end
+        if env.SIMHubCleanup == cleanup then
+            env.SIMHubCleanup = nil
+        end
+        print("[SIM] hub UI closed")
+    end
+
+    local function getQueueFn()
+        local qfn = queue_on_teleport
+        if type(qfn) ~= "function" and type(getgenv) == "function" then
+            local g = getgenv()
+            if type(g) == "table" then
+                qfn = g.queue_on_teleport or (g.syn and g.syn.queue_on_teleport)
+            end
+        end
+        if type(qfn) ~= "function" then
             local okSyn, synRef = pcall(function()
                 return syn
             end)
             if okSyn and type(synRef) == "table" and type(synRef.queue_on_teleport) == "function" then
-                queueFn = synRef.queue_on_teleport
+                qfn = synRef.queue_on_teleport
             end
         end
-        if type(queueFn) == "function" then
-            -- Small queued loader: Volt/Arceus reject huge queued bodies; fetch or read cache after teleport.
-            queueFn([[
-task.spawn(function()
+        return qfn
+    end
+
+    local function queueSelf(dungeon, hardcore)
+        local qfn = getQueueFn()
+        if type(qfn) ~= "function" then
+            print("[SIM] queue_on_teleport unavailable; run the loader again in Raids")
+            return
+        end
+        local cfg = string.format("{dungeon=%q,hardcore=%s}", dungeon, hardcore and "true" or "false")
+        local code = string.format([[task.spawn(function()
     for _ = 1, 400 do
         if game:IsLoaded() then
             break
@@ -45,6 +99,8 @@ task.spawn(function()
         task.wait(0.1)
     end
     local ok, err = pcall(function()
+        local g = (typeof(getgenv) == "function" and getgenv()) or _G
+        g.SIMAutoConfig = %s
         local src
         local okHttp, fetched = pcall(function()
             return game:HttpGet("https://raw.githubusercontent.com/AttackerDestiny/SIM/main/auto.lua")
@@ -61,27 +117,594 @@ task.spawn(function()
             end
         end
         if type(src) ~= "string" or #src < 100 then
-            warn("[RimeAuto] queued load: no source available")
+            warn("[SIM] queued load: no source available")
             return
         end
         local fn = loadstring or load
-        local compiled, err = fn(src)
+        local compiled, err2 = fn(src)
         if compiled then
             compiled()
         else
-            warn("[RimeAuto] loadstring failed: " .. tostring(err))
+            warn("[SIM] loadstring failed: " .. tostring(err2))
         end
     end)
     if not ok then
-        warn("[RimeAuto] queued load failed: " .. tostring(err))
+        warn("[SIM] queued load failed: " .. tostring(err))
     end
 end)
-]])
-            print("[RimeAuto] queued loader for teleport")
-        else
-            print("[RimeAuto] queue_on_teleport unavailable; run the loader again in Raids")
+]], cfg)
+        pcall(qfn, code)
+        print("[SIM] queued loader:", dungeon, hardcore and "Hardcore" or "Normal")
+    end
+
+    local function fireRaid()
+        local d, hc = state.dungeon, state.hardcore
+        if not d then
+            return
         end
+        local ok, err = pcall(function()
+            RS.Shared.Remotes.Events.raidEvent:FireServer("Raid", d, hc)
+        end)
+        print("[SIM] join", d, hc and "Hardcore" or "Normal", ok, err)
+    end
+
+    local function startJoin()
+        local d, hc = state.dungeon, state.hardcore
+        if not d then
+            return
+        end
+        state.loopGen = state.loopGen + 1
+        local gen = state.loopGen
+        queueSelf(d, hc)
+        fireRaid()
+        task.spawn(function()
+            for _ = 1, 20 do
+                task.wait(2.5)
+                if not state.running or state.loopGen ~= gen or state.dungeon ~= d or state.hardcore ~= hc then
+                    break
+                end
+                fireRaid()
+            end
+        end)
+    end
+
+    local function refresh()
+        if not refs.rime then
+            return
+        end
+        local accentRime = Color3.fromRGB(86, 203, 255)
+        local accentOcean = Color3.fromRGB(70, 225, 205)
+        local function styleToggle(row, on, accent)
+            row.card.BackgroundColor3 = on and Color3.fromRGB(24, 43, 59) or Color3.fromRGB(21, 29, 46)
+            row.stroke.Color = on and accent or Color3.fromRGB(70, 95, 130)
+            row.stroke.Transparency = on and 0.25 or 0.78
+            row.track.BackgroundColor3 = on and accent or Color3.fromRGB(48, 60, 82)
+            row.track.BackgroundTransparency = on and 0.15 or 0.35
+            row.knob.Position = UDim2.fromOffset(on and 21 or 3, 3)
+            row.title.TextColor3 = on and Color3.fromRGB(245, 250, 255) or Color3.fromRGB(185, 200, 220)
+        end
+        styleToggle(refs.rime, state.dungeon == "Rime Valley", accentRime)
+        styleToggle(refs.ocean, state.dungeon == "Ocean Floor", accentOcean)
+
+        if state.dungeon then
+            local modeText = state.hardcore and "Hardcore" or "Normal"
+            refs.pill.BackgroundColor3 = Color3.fromRGB(92, 235, 165)
+            refs.dot.BackgroundColor3 = Color3.fromRGB(92, 235, 165)
+            refs.status.Text = "JOIN"
+            refs.status.TextColor3 = Color3.fromRGB(92, 235, 165)
+            refs.footer.Text = string.format("Joining %s  (%s)...", state.dungeon, modeText)
+        else
+            refs.pill.BackgroundColor3 = Color3.fromRGB(130, 160, 200)
+            refs.dot.BackgroundColor3 = Color3.fromRGB(130, 160, 200)
+            refs.status.Text = "IDLE"
+            refs.status.TextColor3 = Color3.fromRGB(175, 200, 225)
+            refs.footer.Text = "Select a dungeon toggle to auto-join. Tap it again to stop."
+        end
+    end
+
+    local function toggleDungeon(name)
+        if state.dungeon == name then
+            state.dungeon = nil
+            state.loopGen = state.loopGen + 1
+        else
+            state.dungeon = name
+            startJoin()
+        end
+        refresh()
+    end
+
+    local function setMode(hardcore)
+        if state.hardcore == hardcore then
+            refresh()
+            return
+        end
+        state.hardcore = hardcore
+        if state.dungeon then
+            startJoin()
+        end
+        refresh()
+    end
+
+    -- Build lobby UI ---------------------------------------------------------
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "SIMAutoHubUI"
+    gui.ResetOnSpawn = false
+    gui.IgnoreGuiInset = true
+    gui.DisplayOrder = 99998
+    gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+
+    local parent = LP:FindFirstChild("PlayerGui") or LP
+    if type(gethui) == "function" then
+        local ok, hui = pcall(gethui)
+        if ok and typeof(hui) == "Instance" then
+            parent = hui
+        end
+    end
+    if type(protect_gui) == "function" then
+        pcall(protect_gui, gui)
+    elseif syn and type(syn.protect_gui) == "function" then
+        pcall(syn.protect_gui, gui)
+    end
+    local parentOk = pcall(function()
+        gui.Parent = parent
     end)
+    if not parentOk then
+        gui.Parent = LP:FindFirstChild("PlayerGui") or LP
+    end
+
+    local frame = Instance.new("Frame")
+    frame.Name = "Panel"
+    frame.Size = UDim2.fromOffset(330, 296)
+    frame.Position = UDim2.fromOffset(14, 54)
+    frame.BackgroundColor3 = Color3.fromRGB(13, 18, 30)
+    frame.BackgroundTransparency = 0.04
+    frame.BorderSizePixel = 0
+    frame.ClipsDescendants = false
+    frame.Parent = gui
+
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, 14)
+    corner.Parent = frame
+    local bgGrad = Instance.new("UIGradient")
+    bgGrad.Rotation = 90
+    bgGrad.Color = ColorSequence.new(Color3.fromRGB(20, 28, 48), Color3.fromRGB(9, 13, 23))
+    bgGrad.Parent = frame
+    local stroke = Instance.new("UIStroke")
+    stroke.Thickness = 1
+    stroke.Color = Color3.fromRGB(82, 112, 165)
+    stroke.Transparency = 0.62
+    stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+    stroke.Parent = frame
+
+    local accent = Instance.new("Frame")
+    accent.Size = UDim2.new(1, -28, 0, 2)
+    accent.Position = UDim2.fromOffset(14, 0)
+    accent.BackgroundColor3 = Color3.fromRGB(86, 203, 255)
+    accent.BorderSizePixel = 0
+    accent.Parent = frame
+    local accentCorner = Instance.new("UICorner")
+    accentCorner.CornerRadius = UDim.new(0, 1)
+    accentCorner.Parent = accent
+    local accentGrad = Instance.new("UIGradient")
+    accentGrad.Color = ColorSequence.new(Color3.fromRGB(86, 203, 255), Color3.fromRGB(169, 132, 255))
+    accentGrad.Parent = accent
+
+    local header = Instance.new("Frame")
+    header.Name = "DragHandle"
+    header.Active = true
+    header.BackgroundTransparency = 1
+    header.Size = UDim2.new(1, -94, 0, 44)
+    header.Position = UDim2.fromOffset(0, 0)
+    header.Parent = frame
+
+    local logo = Instance.new("Frame")
+    logo.Size = UDim2.fromOffset(26, 26)
+    logo.Position = UDim2.fromOffset(12, 9)
+    logo.BackgroundColor3 = Color3.fromRGB(86, 203, 255)
+    logo.BorderSizePixel = 0
+    logo.Parent = frame
+    local logoCorner = Instance.new("UICorner")
+    logoCorner.CornerRadius = UDim.new(0, 8)
+    logoCorner.Parent = logo
+    local logoGrad = Instance.new("UIGradient")
+    logoGrad.Rotation = 45
+    logoGrad.Color = ColorSequence.new(Color3.fromRGB(86, 203, 255), Color3.fromRGB(143, 104, 255))
+    logoGrad.Parent = logo
+    local logoText = Instance.new("TextLabel")
+    logoText.Size = UDim2.new(1, 0, 1, 0)
+    logoText.BackgroundTransparency = 1
+    logoText.Font = Enum.Font.GothamBold
+    logoText.TextSize = 15
+    logoText.TextColor3 = Color3.fromRGB(255, 255, 255)
+    logoText.Text = "S"
+    logoText.Parent = logo
+
+    local title = Instance.new("TextLabel")
+    title.BackgroundTransparency = 1
+    title.Position = UDim2.fromOffset(46, 6)
+    title.Size = UDim2.fromOffset(160, 18)
+    title.Font = Enum.Font.GothamBold
+    title.TextSize = 13
+    title.TextColor3 = Color3.fromRGB(240, 246, 255)
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.Text = "SIM AUTO"
+    title.Parent = frame
+
+    local subtitle = Instance.new("TextLabel")
+    subtitle.BackgroundTransparency = 1
+    subtitle.Position = UDim2.fromOffset(46, 23)
+    subtitle.Size = UDim2.fromOffset(160, 12)
+    subtitle.Font = Enum.Font.GothamMedium
+    subtitle.TextSize = 8
+    subtitle.TextColor3 = Color3.fromRGB(125, 150, 185)
+    subtitle.TextXAlignment = Enum.TextXAlignment.Left
+    subtitle.Text = "DUNGEON CONTROL"
+    subtitle.Parent = frame
+
+    local pill = Instance.new("Frame")
+    pill.Size = UDim2.fromOffset(58, 20)
+    pill.Position = UDim2.new(1, -88, 0, 12)
+    pill.BackgroundColor3 = Color3.fromRGB(130, 160, 200)
+    pill.BackgroundTransparency = 0.82
+    pill.BorderSizePixel = 0
+    pill.Parent = frame
+    local pillCorner = Instance.new("UICorner")
+    pillCorner.CornerRadius = UDim.new(0, 10)
+    pillCorner.Parent = pill
+    local dot = Instance.new("Frame")
+    dot.Size = UDim2.fromOffset(6, 6)
+    dot.Position = UDim2.fromOffset(9, 7)
+    dot.BackgroundColor3 = Color3.fromRGB(130, 160, 200)
+    dot.BorderSizePixel = 0
+    dot.Parent = pill
+    local dotCorner = Instance.new("UICorner")
+    dotCorner.CornerRadius = UDim.new(0, 3)
+    dotCorner.Parent = dot
+    local status = Instance.new("TextLabel")
+    status.BackgroundTransparency = 1
+    status.Position = UDim2.fromOffset(19, 0)
+    status.Size = UDim2.fromOffset(37, 20)
+    status.Font = Enum.Font.GothamBold
+    status.TextSize = 9
+    status.TextColor3 = Color3.fromRGB(175, 200, 225)
+    status.TextXAlignment = Enum.TextXAlignment.Left
+    status.Text = "IDLE"
+    status.Parent = pill
+
+    local close = Instance.new("TextButton")
+    close.Size = UDim2.fromOffset(20, 20)
+    close.Position = UDim2.new(1, -27, 0, 12)
+    close.BackgroundTransparency = 1
+    close.Font = Enum.Font.GothamBold
+    close.TextSize = 14
+    close.TextColor3 = Color3.fromRGB(135, 155, 185)
+    close.Text = "x"
+    close.AutoButtonColor = false
+    close.ZIndex = 6
+    close.Parent = frame
+    close.Activated:Connect(function()
+        cleanup()
+    end)
+
+    local function sectionLabel(text, y)
+        local l = Instance.new("TextLabel")
+        l.BackgroundTransparency = 1
+        l.Position = UDim2.fromOffset(14, y)
+        l.Size = UDim2.fromOffset(200, 12)
+        l.Font = Enum.Font.GothamMedium
+        l.TextSize = 9
+        l.TextColor3 = Color3.fromRGB(135, 152, 180)
+        l.TextXAlignment = Enum.TextXAlignment.Left
+        l.Text = text
+        l.Parent = frame
+        return l
+    end
+    sectionLabel("DUNGEON TOGGLE", 47)
+
+    local function makeToggle(y, titleText, subText, name)
+        local card = Instance.new("TextButton")
+        card.Name = name
+        card.AutoButtonColor = false
+        card.Text = ""
+        card.Size = UDim2.fromOffset(306, 52)
+        card.Position = UDim2.fromOffset(12, y)
+        card.BackgroundColor3 = Color3.fromRGB(21, 29, 46)
+        card.BackgroundTransparency = 0.08
+        card.BorderSizePixel = 0
+        card.Parent = frame
+        local c = Instance.new("UICorner")
+        c.CornerRadius = UDim.new(0, 10)
+        c.Parent = card
+        local st = Instance.new("UIStroke")
+        st.Thickness = 1
+        st.Color = Color3.fromRGB(70, 95, 130)
+        st.Transparency = 0.78
+        st.Parent = card
+        local t = Instance.new("TextLabel")
+        t.BackgroundTransparency = 1
+        t.Position = UDim2.fromOffset(14, 9)
+        t.Size = UDim2.fromOffset(220, 18)
+        t.Font = Enum.Font.GothamBold
+        t.TextSize = 14
+        t.TextColor3 = Color3.fromRGB(185, 200, 220)
+        t.TextXAlignment = Enum.TextXAlignment.Left
+        t.Text = titleText
+        t.Parent = card
+        local s = Instance.new("TextLabel")
+        s.BackgroundTransparency = 1
+        s.Position = UDim2.fromOffset(14, 29)
+        s.Size = UDim2.fromOffset(220, 12)
+        s.Font = Enum.Font.GothamMedium
+        s.TextSize = 9
+        s.TextColor3 = Color3.fromRGB(120, 140, 170)
+        s.TextXAlignment = Enum.TextXAlignment.Left
+        s.Text = subText
+        s.Parent = card
+        local track = Instance.new("Frame")
+        track.Size = UDim2.fromOffset(40, 22)
+        track.Position = UDim2.new(1, -52, 0, 15)
+        track.BackgroundColor3 = Color3.fromRGB(48, 60, 82)
+        track.BackgroundTransparency = 0.35
+        track.BorderSizePixel = 0
+        track.Parent = card
+        local tc = Instance.new("UICorner")
+        tc.CornerRadius = UDim.new(0, 11)
+        tc.Parent = track
+        local knob = Instance.new("Frame")
+        knob.Size = UDim2.fromOffset(16, 16)
+        knob.Position = UDim2.fromOffset(3, 3)
+        knob.BackgroundColor3 = Color3.fromRGB(235, 243, 255)
+        knob.BorderSizePixel = 0
+        knob.Parent = track
+        local kc = Instance.new("UICorner")
+        kc.CornerRadius = UDim.new(0, 8)
+        kc.Parent = knob
+        card.Activated:Connect(function()
+            toggleDungeon(name)
+        end)
+        return { card = card, stroke = st, title = t, track = track, knob = knob }
+    end
+
+    refs.rime = makeToggle(64, "Rime Valley", "Frost Dragon  /  Rime Coins", "Rime Valley")
+    refs.ocean = makeToggle(122, "Ocean Floor", "Leviathan  /  Raid Coins", "Ocean Floor")
+    sectionLabel("MODE", 185)
+
+    local function makeModeButton(x, text, hardcore, accent)
+        local btn = Instance.new("TextButton")
+        btn.AutoButtonColor = false
+        btn.Text = ""
+        btn.Size = UDim2.fromOffset(149, 36)
+        btn.Position = UDim2.fromOffset(x, 202)
+        btn.BackgroundColor3 = Color3.fromRGB(21, 29, 46)
+        btn.BackgroundTransparency = 0.08
+        btn.BorderSizePixel = 0
+        btn.Parent = frame
+        local c = Instance.new("UICorner")
+        c.CornerRadius = UDim.new(0, 9)
+        c.Parent = btn
+        local st = Instance.new("UIStroke")
+        st.Thickness = 1
+        st.Color = Color3.fromRGB(70, 95, 130)
+        st.Transparency = 0.78
+        st.Parent = btn
+        local lbl = Instance.new("TextLabel")
+        lbl.Size = UDim2.new(1, 0, 1, 0)
+        lbl.BackgroundTransparency = 1
+        lbl.Font = Enum.Font.GothamBold
+        lbl.TextSize = 12
+        lbl.TextColor3 = Color3.fromRGB(145, 160, 185)
+        lbl.Text = text
+        lbl.Parent = btn
+        btn.Activated:Connect(function()
+            setMode(hardcore)
+        end)
+        return btn, lbl, st
+    end
+
+    local normalBtn, normalLbl, normalStroke = makeModeButton(12, "Normal", false, Color3.fromRGB(86, 203, 255))
+    local hardBtn, hardLbl, hardStroke = makeModeButton(169, "Hardcore", true, Color3.fromRGB(255, 130, 105))
+
+    local footer = Instance.new("TextLabel")
+    footer.BackgroundTransparency = 1
+    footer.Position = UDim2.fromOffset(14, 246)
+    footer.Size = UDim2.fromOffset(302, 38)
+    footer.Font = Enum.Font.GothamMedium
+    footer.TextSize = 10
+    footer.TextColor3 = Color3.fromRGB(125, 145, 175)
+    footer.TextXAlignment = Enum.TextXAlignment.Left
+    footer.TextYAlignment = Enum.TextYAlignment.Top
+    footer.TextWrapped = true
+    footer.Text = "Select a dungeon toggle to auto-join. Tap it again to stop."
+    footer.Parent = frame
+
+    refs.pill = pill
+    refs.dot = dot
+    refs.status = status
+    refs.footer = footer
+
+    -- refresh() writes normalBtn/hardBtn backgrounds via closures, so patch its
+    -- mode styling through a compact local helper.
+    local function updateModeVisual()
+        local normalOn = not state.hardcore
+        normalBtn.BackgroundColor3 = normalOn and Color3.fromRGB(28, 62, 82) or Color3.fromRGB(21, 29, 46)
+        normalStroke.Color = normalOn and Color3.fromRGB(86, 203, 255) or Color3.fromRGB(70, 95, 130)
+        normalStroke.Transparency = normalOn and 0.2 or 0.78
+        normalLbl.TextColor3 = normalOn and Color3.fromRGB(240, 250, 255) or Color3.fromRGB(145, 160, 185)
+        hardBtn.BackgroundColor3 = state.hardcore and Color3.fromRGB(74, 35, 32) or Color3.fromRGB(21, 29, 46)
+        hardStroke.Color = state.hardcore and Color3.fromRGB(255, 130, 105) or Color3.fromRGB(70, 95, 130)
+        hardStroke.Transparency = state.hardcore and 0.2 or 0.78
+        hardLbl.TextColor3 = state.hardcore and Color3.fromRGB(255, 215, 205) or Color3.fromRGB(145, 160, 185)
+    end
+    -- Full refresh with direct mode button updates.
+    refresh = function()
+        if not refs.rime then
+            return
+        end
+        local accentRime = Color3.fromRGB(86, 203, 255)
+        local accentOcean = Color3.fromRGB(70, 225, 205)
+        local function styleToggle(row, on, accent)
+            row.card.BackgroundColor3 = on and Color3.fromRGB(24, 43, 59) or Color3.fromRGB(21, 29, 46)
+            row.stroke.Color = on and accent or Color3.fromRGB(70, 95, 130)
+            row.stroke.Transparency = on and 0.25 or 0.78
+            row.track.BackgroundColor3 = on and accent or Color3.fromRGB(48, 60, 82)
+            row.track.BackgroundTransparency = on and 0.15 or 0.35
+            row.knob.Position = UDim2.fromOffset(on and 21 or 3, 3)
+            row.title.TextColor3 = on and Color3.fromRGB(245, 250, 255) or Color3.fromRGB(185, 200, 220)
+        end
+        styleToggle(refs.rime, state.dungeon == "Rime Valley", accentRime)
+        styleToggle(refs.ocean, state.dungeon == "Ocean Floor", accentOcean)
+        updateModeVisual()
+        if state.dungeon then
+            local modeText = state.hardcore and "Hardcore" or "Normal"
+            pill.BackgroundColor3 = Color3.fromRGB(92, 235, 165)
+            dot.BackgroundColor3 = Color3.fromRGB(92, 235, 165)
+            status.Text = "JOIN"
+            status.TextColor3 = Color3.fromRGB(92, 235, 165)
+            footer.Text = string.format("Joining %s  (%s)...", state.dungeon, modeText)
+        else
+            pill.BackgroundColor3 = Color3.fromRGB(130, 160, 200)
+            dot.BackgroundColor3 = Color3.fromRGB(130, 160, 200)
+            status.Text = "IDLE"
+            status.TextColor3 = Color3.fromRGB(175, 200, 225)
+            footer.Text = "Select a dungeon toggle to auto-join. Tap it again to stop."
+        end
+    end
+
+    -- Responsive scale for Android / Arceus X.
+    local uiScale = Instance.new("UIScale")
+    uiScale.Parent = frame
+    local function applyScale()
+        local cam = workspace.CurrentCamera
+        local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+        if vp.X < 560 or vp.Y < 400 then
+            uiScale.Scale = 0.74
+        elseif vp.X < 800 or vp.Y < 560 then
+            uiScale.Scale = 0.88
+        else
+            uiScale.Scale = 1
+        end
+    end
+    applyScale()
+    local cam = workspace.CurrentCamera
+    if cam then
+        track(cam:GetPropertyChangedSignal("ViewportSize"):Connect(applyScale))
+    end
+
+    -- Drag: mouse + touch, clamped to viewport.
+    local dragging, dragTouch = false, nil
+    local dragStart, startPos = Vector2.zero, Vector2.zero
+    local function pointerXY(input)
+        if input.UserInputType == Enum.UserInputType.MouseMovement
+            or input.UserInputType == Enum.UserInputType.MouseButton1 then
+            local m = UIS:GetMouseLocation()
+            return m.X, m.Y
+        end
+        return input.Position.X, input.Position.Y
+    end
+    local function moveDrag(input)
+        local x, y = pointerXY(input)
+        local dx, dy = x - dragStart.X, y - dragStart.Y
+        local vp = workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize or Vector2.new(1280, 720)
+        local abs = frame.AbsoluteSize
+        local maxX = math.max(0, vp.X - abs.X)
+        local maxY = math.max(0, vp.Y - abs.Y)
+        frame.Position = UDim2.fromOffset(
+            math.floor(math.clamp(startPos.X + dx, 0, maxX) + 0.5),
+            math.floor(math.clamp(startPos.Y + dy, 0, maxY) + 0.5)
+        )
+    end
+    track(header.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragTouch = input.UserInputType == Enum.UserInputType.Touch and input or nil
+            local x, y = pointerXY(input)
+            dragStart = Vector2.new(x, y)
+            startPos = Vector2.new(frame.Position.X.Offset, frame.Position.Y.Offset)
+        end
+    end))
+    track(UIS.InputChanged:Connect(function(input)
+        if not dragging then
+            return
+        end
+        if input.UserInputType == Enum.UserInputType.Touch then
+            if dragTouch == nil or input == dragTouch then
+                moveDrag(input)
+            end
+        elseif input.UserInputType == Enum.UserInputType.MouseMovement and dragTouch == nil then
+            moveDrag(input)
+        end
+    end))
+    track(UIS.InputEnded:Connect(function(input)
+        if not dragging then
+            return
+        end
+        if input.UserInputType == Enum.UserInputType.MouseButton1 and dragTouch == nil then
+            dragging = false
+        elseif input.UserInputType == Enum.UserInputType.Touch and (dragTouch == nil or input == dragTouch) then
+            dragging = false
+            dragTouch = nil
+        end
+    end))
+    track(UIS.InputBegan:Connect(function(input, processed)
+        if not processed and input.UserInputType == Enum.UserInputType.Keyboard and input.KeyCode == Enum.KeyCode.F8 then
+            cleanup()
+        end
+    end))
+
+    state.ui = gui
+    env.SIMHubCleanup = cleanup
+    refresh()
+    print("[SIM] lobby UI ready; pick Rime Valley or Ocean Floor")
+    return
+end
+
+-- Raids place: pick the selected dungeon (config from hub, or auto-detect).
+local bootEnv = (typeof(getgenv) == "function" and getgenv()) or _G
+local bootCfg = bootEnv.SIMAutoConfig
+local targetDungeon = bootCfg and bootCfg.dungeon or nil
+if not targetDungeon then
+    local mobs = workspace:FindFirstChild("Mobs")
+    if mobs and mobs:FindFirstChild("Leviathan") then
+        targetDungeon = "Ocean Floor"
+    else
+        targetDungeon = "Rime Valley"
+    end
+end
+
+if targetDungeon == "Ocean Floor" then
+    local function fetchOceanSource()
+        local okHttp, fetched = pcall(function()
+            return game:HttpGet("https://raw.githubusercontent.com/AttackerDestiny/SIM/main/ocean.lua")
+        end)
+        if okHttp and type(fetched) == "string" and #fetched > 100 then
+            if type(writefile) == "function" then
+                pcall(writefile, "sim_ocean.lua", fetched)
+            end
+            return fetched
+        end
+        if type(readfile) == "function" then
+            local okRead, cached = pcall(readfile, "sim_ocean.lua")
+            if okRead and type(cached) == "string" and #cached > 100 then
+                return cached
+            end
+        end
+        return nil
+    end
+    local oceanSrc = fetchOceanSource()
+    if oceanSrc then
+        local chunk, err = (loadstring or load)(oceanSrc)
+        if chunk then
+            local ok, runErr = pcall(chunk)
+            if not ok then
+                warn("[SIM] ocean runtime error: " .. tostring(runErr))
+            end
+        else
+            warn("[SIM] ocean loadstring error: " .. tostring(err))
+        end
+    else
+        warn("[SIM] ocean.lua unavailable")
+    end
     return
 end
 
