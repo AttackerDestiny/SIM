@@ -1242,87 +1242,6 @@ local function isDanger(x, z, hazards, extra)
     return false
 end
 
-local function chooseNearAnchor(pos, hazards, anchorPos)
-    local best, bestScore = nil, math.huge
-    local fallback, fallbackScore = nil, math.huge
-    local center = State.arenaCenter
-    local px, pz = pos.X, pos.Z
-    local radii = {
-        CFG.OrbitRadius,
-        CFG.OrbitRadius + 4,
-        CFG.OrbitRadius + 9,
-        CFG.OrbitRadius + 15,
-        CFG.OrbitRadius + 23,
-        CFG.OrbitRadius + 33,
-        CFG.OrbitRadius + 45,
-    }
-    for _, r in ipairs(radii) do
-        for i = 0, 23 do
-            local ang = (i / 24) * math.pi * 2
-            local x = anchorPos.X + math.sin(ang) * r
-            local z = anchorPos.Z + math.cos(ang) * r
-            if not isDanger(x, z, hazards, 0.6) then
-                local dx = x - px
-                local dz = z - pz
-                local d = math.sqrt(dx * dx + dz * dz)
-                local cand = Vector3.new(x, 0, z)
-                local useCenter = center and State.centerActive
-                local dc = useCenter and dist2D(cand, center) or 0
-                local score = d + math.abs(r - CFG.OrbitRadius) * 0.65 + dc * 0.14
-                if not useCenter or dc <= CFG.CenterRadius then
-                    if score < bestScore then
-                        bestScore = score
-                        best = cand
-                    end
-                elseif score < fallbackScore then
-                    fallbackScore = score
-                    fallback = cand
-                end
-            end
-        end
-    end
-    return best or fallback
-end
-
-local function chooseDodgeTarget(pos, hazards, anchorPos)
-    local best, bestScore = nil, math.huge
-    local fallback, fallbackScore = nil, math.huge
-    local center = State.arenaCenter
-    local px, pz = pos.X, pos.Z
-    local radii = { 4, 8, 12, 17, 23, 30, 38, 48, 60, 74 }
-    for _, r in ipairs(radii) do
-        for i = 0, 23 do
-            local ang = (i / 24) * math.pi * 2
-            local x = px + math.sin(ang) * r
-            local z = pz + math.cos(ang) * r
-            if not isDanger(x, z, hazards, 0.5) then
-                local cand = Vector3.new(x, 0, z)
-                local da = anchorPos and dist2D(cand, anchorPos) or 0
-                local useCenter = center and State.centerActive
-                local dc = useCenter and dist2D(cand, center) or 0
-                local score = r * 1.3 + math.max(0, da - CFG.OrbitRadius) * 0.12 + dc * 0.08
-                local okCenter = not useCenter or dc <= CFG.CenterRadius
-                if da <= CFG.MaxLeash and okCenter then
-                    if score < bestScore then
-                        bestScore = score
-                        best = cand
-                    end
-                elseif score < fallbackScore then
-                    fallbackScore = score
-                    fallback = cand
-                end
-            end
-        end
-    end
-    if not best then
-        best = fallback
-    end
-    if not best and anchorPos then
-        best = chooseNearAnchor(pos, hazards, anchorPos)
-    end
-    return best
-end
-
 -- Restart handling ----------------------------------------------------------
 
 local function autoClickRestart(now)
@@ -1622,9 +1541,9 @@ local function mainStep(dt)
     local groundRoot = State.groundRootY or 362.0
     local safeY = groundRoot + CFG.SafeHover
     local bossPos = target.root.Position
-    -- Keep the dive 10 studs above the active target's root so both Leviathan
-    -- (root Y~368) and ground-level Statues (root Y~363) sit inside damage range.
-    local diveY = math.max(groundRoot + 10.0, bossPos.Y + 10.0)
+    -- Dive close to the target's root height so the damage skill is well inside
+    -- its real 3D target range for both Leviathan and ground-level Statues.
+    local diveY = math.max(groundRoot + 4.0, bossPos.Y + 4.0)
 
     if now - (State.lastDecision or 0) >= CFG.DecisionInterval then
         State.lastDecision = now
@@ -1653,8 +1572,8 @@ local function mainStep(dt)
             local vert = math.abs(diveY - bossPos.Y)
             local eff = State.dmgRange
             local maxHoriz = (eff and eff > vert) and math.sqrt(eff * eff - vert * vert) or 0
-            if maxHoriz >= 4 then
-                local dr = math.clamp(maxHoriz * 0.62, 3, CFG.DiveRadius)
+            if maxHoriz >= 2 then
+                local dr = math.clamp(maxHoriz * 0.5, 2.5, CFG.DiveRadius)
                 local baseAng = math.atan2(pos.X - bossPos.X, pos.Z - bossPos.Z)
                 local chosen = nil
                 for _, off in ipairs({ 0, 0.35, -0.35, 0.7, -0.7, 1.05, -1.05, 1.4, -1.4 }) do
@@ -1796,7 +1715,7 @@ local function mainStep(dt)
     elseif State.phase == "dive" then
         State.wantDive = false
         if not State.diveCast then
-            if newPos.Y <= diveY + 1.2 and dBoss3D <= (State.dmgRange or 0) - 1.5 then
+            if newPos.Y <= diveY + 1.0 and dBoss3D <= (State.dmgRange or 0) - 2.5 then
                 tryDiveDamageCast(now, dBoss3D, newPos)
             end
         end
